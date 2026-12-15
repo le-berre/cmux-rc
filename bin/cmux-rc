@@ -171,7 +171,7 @@ if [ "$ACTION" = self-update ]; then
   case "$me" in
     */Cellar/cmux-rc/*)
       echo "cmux-rc: installed with Homebrew; running brew upgrade" >&2
-      exec brew upgrade "$REPO/cmux-rc" ;;
+      exec brew upgrade le-berre/tap/cmux-rc ;;
   esac
   prefix=$(cd "$(dirname "$me")/.." && pwd)
   echo "cmux-rc: updating the copy in $prefix from the latest release of $REPO" >&2
