@@ -1,0 +1,6 @@
+#!/bin/bash
+# Test stub: records the call, answers from $STUB_SSH_OUT (default: nothing), never connects.
+printf '%s\n' "$*" >>"${STUB_LOG:-/dev/null}"
+cat >/dev/null
+[ -n "${STUB_SSH_OUT:-}" ] && printf '%s\n' "$STUB_SSH_OUT"
+exit "${STUB_SSH_RC:-0}"
