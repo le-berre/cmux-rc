@@ -1,0 +1,753 @@
+#!/bin/bash
+# cmux-rc — open the Claude Code tmux sessions of a remote host in cmux workspaces.
+# Claude keeps running on the host; cmux on this Mac shows it. See README.md.
+# SPDX-License-Identifier: MIT
+# Host paths stay literal ("~/...") here and are expanded on the host; strings with $ in
+# single quotes are scripts for the host.
+# shellcheck disable=SC2088,SC2016,SC2094
+set -euo pipefail
+
+VERSION="0.0.0" # x-release-please-version
+REPO="le-berre/cmux-rc"
+
+usage() {
+  cat <<'USAGE'
+cmux-rc — open the Claude Code tmux sessions of a remote host in cmux.
+
+Usage:
+  cmux-rc                    every "<dir> (HOST)" tmux session on the host, one cmux workspace each
+                             (tmux on the left, a browser on the right); an open one is selected
+  cmux-rc <org>              only the session of the dir CODE_DIR/<org> on the host, created if
+                             missing (match ignores case, "-" and "_"; exact, else unique prefix)
+  cmux-rc <window>           no dir of that name: the tmux window of that name, in this terminal
+  cmux-rc 'SESSION:INDEX'    that tmux window, when several share a name (as --list prints it)
+  cmux-rc --tabs <text>      every tmux window and outside-tmux Claude whose name, session or dir
+                             contains <text>, one new tab each in the workspace of its org
+  cmux-rc --list             print every tmux window on the host; opens nothing
+  cmux-rc --status           print the tmux sessions, cmux workspaces and outside-tmux Claudes
+  cmux-rc --mirror [org]     mirror the session with `cmux ssh-tmux` instead (no browser pane)
+  cmux-rc --no-start         only mirror the sessions that exist
+  cmux-rc --ssh [args]       a plain `cmux ssh` workspace (args go to cmux ssh)
+  cmux-rc --mosh [args]      a bare shell over `cmux mosh` (no tmux)
+
+  --host HOST                the ssh alias of the host for this run (overrides HOST)
+  --config                   print the effective configuration and where each value comes from
+  --host-install             copy the bundled tmux-win helper to TMUX_WIN on the host
+  --self-update              update cmux-rc (Homebrew, or the install.sh it came from)
+  --version, -h/--help
+
+Configuration: ${XDG_CONFIG_HOME:-~/.config}/cmux-rc/config (KEY=value lines), overridden by
+CMUX_RC_<KEY> environment variables, overridden by flags. Keys: HOST, CODE_DIR, DEFAULT_NAME,
+DEFAULT_DIR, DEFAULT_BROWSER_URL, BROWSER_URL, COMMAND, TUI, TUI_SESSION, TMUX_WIN,
+SSH_TIMEOUT, RESTORE_WAIT, TMUX_MOUSE. See config.example.
+USAGE
+}
+
+# --- configuration ---------------------------------------------------------------------------
+# Each key has CFG_<KEY> (value) and SRC_<KEY> (default, config file or env). Bash 3.2 (macOS
+# /bin/bash) has no associative arrays, hence the prefixed variables.
+KEYS="HOST CODE_DIR DEFAULT_NAME DEFAULT_DIR DEFAULT_BROWSER_URL BROWSER_URL COMMAND TUI TUI_SESSION TMUX_WIN SSH_TIMEOUT RESTORE_WAIT TMUX_MOUSE"
+setcfg() { printf -v "CFG_$1" '%s' "$2"; printf -v "SRC_$1" '%s' "$3"; }
+cfg() { local n="CFG_$1"; printf '%s' "${!n}"; }
+setcfg HOST "" default
+setcfg CODE_DIR "~/code" default
+setcfg DEFAULT_NAME main default
+setcfg DEFAULT_DIR "~" default
+setcfg DEFAULT_BROWSER_URL "" default
+setcfg BROWSER_URL "https://github.com/{org}" default
+setcfg COMMAND claude default
+setcfg TUI "~/.local/bin/cmux-tui" default
+setcfg TUI_SESSION cmux default
+setcfg TMUX_WIN "~/.local/bin/tmux-win" default
+setcfg SSH_TIMEOUT 8 default
+setcfg RESTORE_WAIT 40 default
+setcfg TMUX_MOUSE on default
+
+CONFIG_FILE=${CMUX_RC_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/cmux-rc/config}
+if [ -f "$CONFIG_FILE" ]; then
+  # KEY=value lines; "#" comments and blank lines are skipped; one pair of surrounding quotes is
+  # removed. The file is parsed, never sourced, so it cannot run code.
+  lineno=0
+  while IFS= read -r line || [ -n "$line" ]; do
+    lineno=$((lineno + 1))
+    line=${line#"${line%%[![:space:]]*}"}
+    case "$line" in ''|'#'*) continue ;; esac
+    if [[ ! $line =~ ^([A-Z_]+)=(.*)$ ]]; then
+      echo "cmux-rc: $CONFIG_FILE:$lineno: not KEY=value, ignored" >&2; continue
+    fi
+    k=${BASH_REMATCH[1]} v=${BASH_REMATCH[2]}
+    v=${v%"${v##*[![:space:]]}"}
+    if [[ $v =~ ^\"(.*)\"$ ]] || [[ $v =~ ^\'(.*)\'$ ]]; then v=${BASH_REMATCH[1]}; fi
+    case " $KEYS " in
+      *" $k "*) setcfg "$k" "$v" "$CONFIG_FILE" ;;
+      *) echo "cmux-rc: $CONFIG_FILE:$lineno: unknown key '$k', ignored" >&2 ;;
+    esac
+  done <"$CONFIG_FILE"
+fi
+for k in $KEYS; do
+  e="CMUX_RC_$k"
+  if [ -n "${!e+set}" ]; then setcfg "$k" "${!e}" "env $e"; fi
+done
+
+# --- arguments -------------------------------------------------------------------------------
+ORG=
+WIN=
+SESSION=
+START=1
+MIRROR=0
+TABS=0
+STATUS=0
+LIST=0
+REATTACHED=
+LAUNCH_NOTE=
+ACTION=
+# Options that need no host, and --host, which may come before --ssh/--mosh.
+case "${1:-}" in
+  -h|--help) usage; exit 0 ;;
+  --version|-V) echo "cmux-rc $VERSION"; exit 0 ;;
+esac
+if [ "${1:-}" = --host ]; then setcfg HOST "${2:?cmux-rc: --host needs a host}" "flag --host"; shift 2; fi
+case "${1:-}" in
+  --ssh|--mosh) ACTION=${1#--}; shift ;;
+esac
+if [ -z "$ACTION" ]; then
+  while [ $# -gt 0 ]; do
+    arg=$1; shift
+    case "$arg" in
+      --host) setcfg HOST "${1:?cmux-rc: --host needs a host}" "flag --host"; shift ;;
+      --no-start) START=0 ;;
+      --tabs) TABS=1 ;;
+      --mirror) MIRROR=1 ;;
+      --status) STATUS=1; START=0 ;;
+      --list) LIST=1 ;;
+      --config) ACTION=config ;;
+      --host-install) ACTION=host-install ;;
+      --self-update) ACTION=self-update ;;
+      --version|-V) echo "cmux-rc $VERSION"; exit 0 ;;
+      -h|--help) usage; exit 0 ;;
+      -*) echo "cmux-rc: unknown option '$arg' (cmux-rc --help)" >&2; exit 2 ;;
+      *) ORG=$arg ;;
+    esac
+  done
+fi
+
+HOST=$(cfg HOST)
+CODE_DIR=$(cfg CODE_DIR)
+DEFAULT_NAME=$(cfg DEFAULT_NAME)
+DEFAULT_DIR=$(cfg DEFAULT_DIR)
+DEFAULT_BROWSER_URL=$(cfg DEFAULT_BROWSER_URL)
+BROWSER_URL=$(cfg BROWSER_URL)
+COMMAND=$(cfg COMMAND)
+TUI=$(cfg TUI)
+TUI_SESSION=$(cfg TUI_SESSION)
+TMUX_WIN=$(cfg TMUX_WIN)
+SSH_TIMEOUT=$(cfg SSH_TIMEOUT)
+RESTORE_WAIT=$(cfg RESTORE_WAIT)
+TMUX_MOUSE=$(cfg TMUX_MOUSE)
+
+if [ "$ACTION" = config ]; then
+  echo "# config file: $CONFIG_FILE$([ -f "$CONFIG_FILE" ] || echo ' (absent)')"
+  for k in $KEYS; do
+    s="SRC_$k"
+    printf '%s=%s\t# %s\n' "$k" "$(cfg "$k")" "${!s}"
+  done
+  exit 0
+fi
+
+# The script's own location, symlinks resolved (Homebrew links bin/cmux-rc into its prefix).
+self_path() {
+  local p=$0 d
+  while [ -L "$p" ]; do
+    d=$(cd -P "$(dirname "$p")" && pwd)
+    p=$(readlink "$p")
+    case "$p" in /*) ;; *) p="$d/$p" ;; esac
+  done
+  d=$(cd -P "$(dirname "$p")" && pwd)
+  printf '%s/%s\n' "$d" "$(basename "$p")"
+}
+
+if [ "$ACTION" = self-update ]; then
+  me=$(self_path)
+  case "$me" in
+    */Cellar/cmux-rc/*)
+      echo "cmux-rc: installed with Homebrew; running brew upgrade" >&2
+      exec brew upgrade "$REPO/cmux-rc" ;;
+  esac
+  prefix=$(cd "$(dirname "$me")/.." && pwd)
+  echo "cmux-rc: updating the copy in $prefix from the latest release of $REPO" >&2
+  curl -fsSL "https://raw.githubusercontent.com/$REPO/main/install.sh" | PREFIX="$prefix" sh
+  exit $?
+fi
+
+# --- validation ------------------------------------------------------------------------------
+die() { echo "cmux-rc: $*" >&2; exit 2; }
+[ -n "$HOST" ] || die "no host: set HOST in $CONFIG_FILE, or CMUX_RC_HOST, or pass --host HOST"
+[[ $HOST =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "bad host '$HOST'"
+[[ $DEFAULT_NAME =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]] || die "bad DEFAULT_NAME '$DEFAULT_NAME'"
+[[ $TUI_SESSION =~ ^[A-Za-z0-9_-]+$ ]] || die "bad TUI_SESSION '$TUI_SESSION'"
+[[ $SSH_TIMEOUT =~ ^[0-9]+$ ]] || die "bad SSH_TIMEOUT '$SSH_TIMEOUT'"
+[[ $RESTORE_WAIT =~ ^[0-9]+$ ]] || die "bad RESTORE_WAIT '$RESTORE_WAIT'"
+case "$TMUX_MOUSE" in on|off) ;; *) die "bad TMUX_MOUSE '$TMUX_MOUSE' (on or off)" ;; esac
+for k in CODE_DIR DEFAULT_DIR TMUX_WIN TUI; do
+  v=$(cfg "$k")
+  # Paths on the host: "~" or "~/..." is expanded there. No quote, no newline.
+  [[ $v =~ ^[A-Za-z0-9~/._@+\ -]*$ ]] || die "bad $k '$v' (only letters, digits, space and ~/._@+-)"
+done
+[ -n "$CODE_DIR" ] && [ -n "$DEFAULT_DIR" ] && [ -n "$TMUX_WIN" ] || die "CODE_DIR, DEFAULT_DIR and TMUX_WIN must not be empty"
+[ -n "$COMMAND" ] || die "COMMAND must not be empty"
+
+# --- remote helpers --------------------------------------------------------------------------
+# sq WORD: WORD quoted for a POSIX shell.
+sq() { printf "'%s'" "${1//\'/\'\\\'\'}"; }
+# A host path as a shell word: "~/x" becomes "$HOME"/'x', so the host's shell expands it.
+rpath_word() {
+  case "$1" in
+    "~") printf '"$HOME"' ;;
+    "~/"*) printf '"$HOME"/%s' "$(sq "${1#\~/}")" ;;
+    *) sq "$1" ;;
+  esac
+}
+
+# Prepended to every script run on the host. The first nine arguments are the configuration;
+# the script's own arguments follow, as $1 ... after the shift.
+REMOTE_LIB=$(cat <<'LIB'
+xpath() { case $1 in ("~") REPLY=$HOME ;; ("~/"*) REPLY=$HOME/${1#\~/} ;; (*) REPLY=$1 ;; esac }
+tilde() { case $1 in ("$HOME") REPLY="~" ;; ("$HOME"/*) REPLY="~${1#$HOME}" ;; (*) REPLY=$1 ;; esac }
+xpath $1; code=$REPLY
+dname=$2
+xpath $3; ddir=$REPLY
+tui=; [[ -n $4 ]] && { xpath $4; tui=$REPLY; }
+[[ -n $tui && -x $tui ]] && (( $+commands[jq] )) || tui=
+tuis=$5 cmd=$6 restore=$7 mouse=$8 host=$9
+shift 9
+LIB
+)
+
+# on_host ARGS... <script: run the zsh script on stdin on the host (a login shell, so tmux is
+# on PATH), with the configuration and ARGS as arguments.
+on_host() {
+  local q='' a
+  for a in "$CODE_DIR" "$DEFAULT_NAME" "$DEFAULT_DIR" "$TUI" "$TUI_SESSION" "$COMMAND" \
+    "$RESTORE_WAIT" "$TMUX_MOUSE" "$HOST" "$@"; do
+    q="$q $(sq "$a")"
+  done
+  { printf '%s\n' "$REMOTE_LIB"; cat; } |
+    ssh -o ConnectTimeout="$SSH_TIMEOUT" "$HOST" "zsh -l -s --$q"
+}
+
+if [ "$ACTION" = host-install ]; then
+  share=${CMUX_RC_SHARE:-$(dirname "$(self_path)")/../share/cmux-rc}
+  [ -f "$share/tmux-win" ] || die "tmux-win not found in $share (set CMUX_RC_SHARE)"
+  # shellcheck disable=SC2016 # expanded on the host
+  dest=$(ssh -o ConnectTimeout="$SSH_TIMEOUT" "$HOST" "zsh -c $(sq '
+    x=$1
+    case $x in ("~") x=$HOME ;; ("~/"*) x=$HOME/${x#\~/} ;; esac
+    mkdir -p -- "${x:h}" && cat >"$x" && chmod 755 "$x" && print -r -- "$x"') zsh $(sq "$TMUX_WIN")" \
+    <"$share/tmux-win") || { echo "cmux-rc: could not install tmux-win on $HOST" >&2; exit 1; }
+  echo "cmux-rc: installed tmux-win on $HOST at $dest"
+  exit 0
+fi
+
+if [ "$ACTION" = ssh ]; then exec cmux ssh "$HOST" --name "$HOST" "$@"; fi
+# In cmux 0.65.2 creating a mosh workspace fails now and then with "Failed to write to socket
+# (Broken pipe)" and leaves no workspace, so retry. mosh needs UDP to the host.
+if [ "$ACTION" = mosh ]; then
+  for _ in 1 2 3 4 5; do
+    cmux mosh "$HOST" --name "$HOST" "$@" && exit 0
+    sleep 1
+  done
+  exit 1
+fi
+
+# SESSION:INDEX of a tmux window, as `cmux-rc --list` prints it. No quote, so it is safe inside
+# single quotes, on the host and in the command typed into a tab.
+win_re='^[A-Za-z0-9][A-Za-z0-9 ._()-]*:[0-9]+$'
+if [[ $ORG =~ $win_re ]]; then
+  WIN=$ORG
+  [ "$MIRROR" = 0 ] || die "--mirror takes an org, not a window"
+# At least one letter or digit: a name of only "-" and "_" would match every dir.
+elif [[ -n "$ORG" && ! "$ORG" =~ ^[A-Za-z0-9_-]*[A-Za-z0-9][A-Za-z0-9_-]*$ ]]; then
+  die "bad org name '$ORG'"
+fi
+# --tabs always searches the windows: the text is not looked up as an org dir.
+if [ "$TABS" = 1 ]; then
+  [ -n "$ORG" ] || die "--tabs needs a text to look for, e.g. --tabs api-server"
+  [ "$MIRROR" = 0 ] && [ "$STATUS" = 0 ] && [ "$LIST" = 0 ] || die "--tabs does not go with --mirror, --status or --list"
+  WIN=$ORG
+fi
+
+# --- all sessions / --list -------------------------------------------------------------------
+# No org, no --mirror/--no-start/--status: open every session the host has, one workspace each.
+# Looks the sessions up first (grouped clones such as "x tab 123" or "x win-45" are not sessions
+# of their own), prints what it found, then runs this script once per session.
+if [ -z "$ORG" ] && [ "$MIRROR" = 0 ] && [ "$STATUS" = 0 ] && [ "${CMUX_RC_CHILD:-}" != 1 ] && [ "$START" = 1 ]; then
+  if [ "$LIST" = 1 ]; then
+    # Every window of the host, one line per group and window, as `tmux-win -l` prints them:
+    # SESSION:INDEX, window name, dir of the active pane, "attached".
+    out=$(on_host 2>/dev/null <<'REMOTE'
+echo "ok"
+# Fields split by the unit separator (\037). tmux refuses control characters (newline, \037)
+# in session and window names, but a pane path may hold any byte. So the names come from one
+# list-windows call, and each path from its own call, made printable with ${(V)} (a newline
+# shows as "\n", \037 as "^_") before it joins the record: no path can split a record.
+s=$'\037'
+tmux list-windows -a -F "#{session_name}$s#{window_index}$s#{window_name}$s#{session_group}$s#{session_attached}$s#{window_id}" 2>/dev/null |
+  while IFS=$s read -r sn wi wn sg sa wid; do
+    p=$(tmux display-message -p -t "$wid" '#{pane_current_path}' 2>/dev/null; print x)
+    # The output is PATH, the newline display-message prints after it, then x: drop the x
+    # and that one newline. A newline that ends PATH itself stays.
+    p=${p%x}; p=${p%$'\n'}
+    print -r -- "$sn$s$wi$s$wn$s${(V)p}$s$sg$s$sa"
+  done |
+  awk -F"$s" '
+    NF == 6 { k = ($5 != "") ? $5 FS $2 : $1 FS $2
+      if ($6 > 0) att[k] = 1
+      if (!(k in sess)) { sess[k] = $1; idx[k] = $2; name[k] = $3; path[k] = $4; order[++n] = k }
+      # Show the group by its base session (the one named like the group), whatever order
+      # tmux lists the members in. Not the group name itself: after a rename or kill it may
+      # name no session, and SESSION:INDEX must work with tmux-win.
+      if ($5 != "" && $1 == $5) sess[k] = $1 }
+    END { h = ENVIRON["HOME"]
+          for (i = 1; i <= n; i++) { k = order[i]; p = path[k]
+            # "~" only for $HOME itself or a path under it, not for "$HOME-old/x".
+            if (p == h) p = "~"; else if (index(p, h "/") == 1) p = "~" substr(p, length(h) + 1)
+            printf "  %-34s %-18s %-40s %s\n", sess[k] ":" idx[k], name[k], p, (k in att ? "attached" : "") } }'
+true
+REMOTE
+    ) || out=
+    [ "${out%%$'\n'*}" = ok ] || { echo "cmux-rc: could not read the windows of '$HOST' over ssh" >&2; exit 1; }
+    out=${out#ok}; out=${out#$'\n'}
+    [ -n "$out" ] || { echo "cmux-rc: no tmux windows on '$HOST'" >&2; exit 0; }
+    printf '%s\n' "$out"
+    exit 0
+  fi
+  rows=$(on_host 2>/dev/null <<'REMOTE'
+tmux list-sessions -F '#{session_name}|#{session_windows}|#{session_attached}|#{session_group}' 2>/dev/null
+true
+REMOTE
+  ) || { echo "cmux-rc: could not read the sessions of '$HOST' over ssh" >&2; exit 1; }
+  # Base sessions only: ungrouped, or the one whose name is the group's name. Sorted by name.
+  sessions=$(awk -F'|' '$4 == "" || $4 == $1' <<<"$rows" | LC_ALL=C sort -t'|' -k1,1)
+  plan=()
+  echo "cmux-rc: tmux sessions on $HOST:" >&2
+  while IFS='|' read -r name wins att _; do
+    [ -n "$name" ] || continue
+    suffix=" ($HOST)"
+    if [[ $name == *"$suffix" ]]; then
+      org=${name%"$suffix"}
+      # The default session "DEFAULT_NAME (HOST)" lives in DEFAULT_DIR: no org argument.
+      [ "$org" = "$DEFAULT_NAME" ] && org=
+      plan+=("${org:-@default}")
+      printf '  %-34s %s window(s), %s attached  -> workspace\n' "$name" "$wins" "$att" >&2
+    else
+      printf '  %-34s %s window(s), %s attached  (not named "<dir>%s": skipped)\n' "$name" "$wins" "$att" "$suffix" >&2
+    fi
+  done <<<"$sessions"
+  if [ ${#plan[@]} -eq 0 ]; then plan=(@default); fi
+  rc=0
+  for org in "${plan[@]}"; do
+    [ "$org" = @default ] && org=
+    # shellcheck disable=SC2086 # no argument for the default session
+    CMUX_RC_CHILD=1 CMUX_RC_QUIET=1 "$0" --host "$HOST" $org || { echo "cmux-rc: '${org:-$DEFAULT_NAME}' failed" >&2; rc=1; }
+  done
+  CMUX_RC_CHILD=1 "$0" --host "$HOST" --status || true
+  exit $rc
+fi
+[ "$LIST" = 1 ] && die "--list is for the all-sessions mode (no org, no --mirror)"
+
+# --- the session of one org ------------------------------------------------------------------
+if [ "$START" = 1 ] && [ -z "$WIN" ]; then
+  # Writes the session's dir and name to stdout, its messages to stderr. "=name" makes tmux
+  # match the session name exactly (a bare name also matches prefixes).
+  rc=0
+  SESSION=$(on_host "$ORG" <<'REMOTE'
+want=${1:-}
+if [[ -z $want ]]; then
+  dir=$ddir org=$dname
+else
+  norm() { local s=${1:l}; print -r -- ${${s//-/}//_/} }
+  w=$(norm $want) exact=() prefix=()
+  for d in $code/*(/N:t); do
+    n=$(norm $d)
+    [[ $n == $w ]] && exact+=$d
+    [[ $n == ${w}* ]] && prefix+=$d
+  done
+  if (( $#exact == 1 )); then match=$exact[1]
+  elif (( $#exact == 0 && $#prefix == 1 )); then match=$prefix[1]
+  elif (( $#prefix )); then
+    tilde $code
+    print -r -- "cmux-rc: '$want' matches more than one dir in $REPLY: $prefix" >&2; exit 2
+  else
+    # Exit 3: no dir, so the caller looks for tmux windows and Claude sessions instead.
+    exit 3
+  fi
+  dir=$code/$match org=${match//[.:]/_}   # tmux does not allow "." or ":" in a session name
+fi
+[[ -d $dir ]] || { print -r -- "cmux-rc: no dir $dir on $host" >&2; exit 1; }
+session="$org ($host)"
+# Just after a login, a tmux plugin such as tmux-continuum may restore the saved sessions. If
+# the tmux server is less than 2 minutes old, wait up to RESTORE_WAIT s for the session to come
+# back; without the wait, this script would make a new session first.
+started=$(tmux display-message -p '#{start_time}' 2>/dev/null)
+if [[ -n $started ]] && (( $(date +%s) - started < 120 )); then
+  for (( i = 0; i < restore; i += 2 )); do
+    tmux has-session -t "=$session" 2>/dev/null && break
+    sleep 2
+  done
+fi
+if ! tmux has-session -t "=$session" 2>/dev/null; then
+  # A normal interactive shell with the command typed into it: the shell stays when it exits.
+  tmux new-session -d -s "$session" -c "$dir" && tmux send-keys -t "=$session:" "$cmd" Enter ||
+    { print -r -- "cmux-rc: could not start tmux session '$session'" >&2; exit 1; }
+fi
+# The tmux panes live inside one cmux terminal: mouse mode lets a click pick a pane.
+tmux set-option -t "=$session:" mouse $mouse >/dev/null ||
+  print -r -- "cmux-rc: could not set mouse mode for '$session'" >&2
+tilde $dir
+print -r -- "cmux-rc: tmux session '$session' in $REPLY" >&2
+print -r -- "$dir"
+print -r -- "$session"
+REMOTE
+) || rc=$?
+  if [ "$rc" = 3 ]; then
+    [ "$MIRROR" = 0 ] || die "no dir in $CODE_DIR on $HOST matches '$ORG'"
+    WIN=$ORG SESSION=
+  else
+    [ "$rc" = 0 ] || exit "$rc"
+    # The last line is the session name, the one before it the session's dir on the host.
+    DIR=$(printf '%s\n' "$SESSION" | tail -n 2 | head -n 1)
+    SESSION=${SESSION##*$'\n'}
+  fi
+fi
+
+# jq finds the workspace (macOS 15 and later have /usr/bin/jq).
+HAVE_JQ=1
+command -v jq >/dev/null 2>&1 || HAVE_JQ=0
+
+# What exists, so a launch is easy to understand: tmux sessions on the host, the cmux
+# workspaces here, and the Claude sessions running outside tmux (the ones a new workspace
+# reattaches).
+report() {
+  [ "${CMUX_RC_QUIET:-}" = 1 ] && { echo "cmux-rc: ${LAUNCH_NOTE:-status}" >&2; return 0; }
+  echo "cmux-rc: ${LAUNCH_NOTE:-status}" >&2
+  local kind a b c d n note remote rem ref title t br tree
+  remote=$(on_host 2>/dev/null <<'REMOTE'
+echo "ok|"
+tmux list-sessions -F "tmux|#{session_name}|#{session_windows}|#{session_attached}|#{session_group}" 2>/dev/null
+[[ -n $tui ]] || exit 0
+for id in $($tui --session $tuis --json terminal list 2>/dev/null | jq -r '.[] | select(.running) | .id'); do
+  $tui --session $tuis --json terminal $id process show 2>/dev/null | jq -r --arg id $id --arg h "$HOME" '
+    select((.foreground_executable // "") | test("claude"))
+    | (.foreground_cwd // "?") as $d
+    | (if $d == $h then "~" elif ($d | startswith($h + "/")) then "~" + ($d | ltrimstr($h)) else $d end) as $p
+    | "claude|\($id)|\($p)"'
+done
+true
+REMOTE
+  ) || remote=
+  if [[ $remote != ok\|* ]]; then
+    echo "  (could not read $HOST over ssh)" >&2
+  else
+    echo "tmux sessions on $HOST:" >&2
+    n=0
+    while IFS='|' read -r kind a b c d; do
+      [ "$kind" = tmux ] || continue
+      n=$((n + 1))
+      note=
+      [ "$a" = "${SESSION:-}" ] && note="  <- this launch"
+      [ -n "$d" ] && [ "$d" != "$a" ] && note="$note  (grouped with '$d')"
+      printf '  %-34s %s window(s), %s attached%s\n' "$a" "$b" "$c" "$note" >&2
+    done <<<"$remote"
+    [ "$n" -gt 0 ] || echo "  none" >&2
+    if [ -n "$TUI" ]; then
+      echo "Claude sessions running outside tmux on $HOST:" >&2
+      n=0
+      while IFS='|' read -r kind a b; do
+        [ "$kind" = claude ] || continue
+        n=$((n + 1))
+        case " $REATTACHED " in *" $a "*) note="reattached in this workspace" ;; *) note="(not attached by this launch; it may be open in another workspace)" ;; esac
+        printf '  %-40s %s  %s\n' "$a" "$b" "$note" >&2
+      done <<<"$remote"
+      [ "$n" -gt 0 ] || echo "  none" >&2
+    fi
+  fi
+  if [ "$HAVE_JQ" != 1 ]; then
+    echo "cmux workspaces: not listed (jq not found)" >&2
+  else
+    echo "cmux workspaces in this window:" >&2
+    # Best effort: a failing cmux call must not turn a finished launch into a nonzero exit.
+    rem=$(CMUX_QUIET=1 cmux workspace list --json 2>/dev/null | jq -r '.workspaces[] | select(.remote.enabled == true) | .ref') || rem=
+    tree=$(CMUX_QUIET=1 cmux tree --json 2>/dev/null | jq -r '
+      .windows[].workspaces[] | [.ref, .title,
+        ([.panes[].surfaces[]? | select(.type == "terminal")] | length),
+        ([.panes[].surfaces[]? | select(.type == "browser")] | length)] | @tsv') || tree=
+    if [ -z "$tree" ]; then
+      echo "  (unavailable: cmux did not answer)" >&2
+    else
+      while IFS=$'\t' read -r ref title t br; do
+        kind=local
+        case $'\n'"$rem"$'\n' in *$'\n'"$ref"$'\n'*) kind=ssh ;; esac
+        printf '  %-24s %-30s %-5s %s terminal(s), %s browser(s)\n' "$ref" "\"$title\"" "$kind" "$t" "$br" >&2
+      done <<<"$tree"
+    fi
+  fi
+}
+if [ "$STATUS" = 1 ]; then report; exit 0; fi
+if [ -z "$SESSION" ] && [ -z "$WIN" ]; then
+  cmux ssh-tmux "$HOST"
+  LAUNCH_NOTE="mirrored the tmux sessions of $HOST with cmux ssh-tmux (no session started)"
+  report
+  exit 0
+fi
+
+# The last workspace of this cmux window titled $SESSION. `workspace_ref true`: this script's own
+# kind, a `cmux ssh` workspace (.remote.enabled) whose terminals are plain shells, not a
+# `cmux ssh-tmux` mirror (.remote.terminal_tmux_session). `workspace_ref false`: any other
+# workspace with that title, such as a mirror.
+workspace_ref() {
+  CMUX_QUIET=1 cmux workspace list --json | jq -r --arg t "$SESSION" --argjson own "$1" '
+    [.workspaces[] | select(.title == $t)
+      | select(((.remote.enabled == true) and (.remote.terminal_tmux_session == null)) == $own)
+      | .ref] | last // empty'
+}
+
+# Open a terminal tab in workspace $1 and type $2 into it. `cmux new-surface --command` fails in
+# a `cmux ssh` workspace, so make an empty tab, wait for its ref to show up (the tab arrives
+# asynchronously), then type the command.
+tab_surfaces() {
+  CMUX_QUIET=1 cmux tree --json | jq -r --arg w "$1" \
+    '.windows[].workspaces[] | select(.ref == $w) | .panes[].surfaces[]? | select(.type == "terminal") | .ref'
+}
+open_tab() {
+  local before new=
+  before=$(tab_surfaces "$1")
+  CMUX_QUIET=1 cmux new-surface --type terminal --workspace "$1" --focus false >/dev/null </dev/null || return 1
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    new=$(comm -13 <(sort <<<"$before") <(tab_surfaces "$1" | sort) | head -n 1)
+    [ -n "$new" ] && break
+    sleep 0.5
+  done
+  [ -n "$new" ] || return 1
+  CMUX_QUIET=1 cmux send --surface "$new" "$2
+" >/dev/null </dev/null
+}
+tui_attach_cmd() { printf '%s attach --session %s --terminal %s' "$(rpath_word "$TUI")" "$TUI_SESSION" "$1"; }
+
+# <window> or SESSION:INDEX, the default: open it in this terminal with tmux-win on the host,
+# which attaches a new session of the window's group, removed on detach, and errs on no or
+# several matches.
+if [ -n "$WIN" ] && [ "$TABS" = 0 ]; then
+  [ -t 0 ] && [ -t 1 ] || die "a window needs a terminal to attach in (or use --tabs)"
+  echo "cmux-rc: '$WIN' is no dir in $CODE_DIR on $HOST; opening the tmux window of that name here (tmux-win). Several matches: give SESSION:INDEX, or use --tabs" >&2
+  # shellcheck disable=SC2016 # expanded on the host
+  exec ssh -t "$HOST" "zsh -l -c $(sq '[[ -x $1 ]] || { print -r -- "cmux-rc: no tmux-win at $1 on this host; run cmux-rc --host-install" >&2; exit 127; }; exec "$1" "$2"') zsh $(rpath_word "$TMUX_WIN") $(sq "$WIN")"
+fi
+
+# --tabs <text> or SESSION:INDEX: the tmux windows and the Claude sessions outside tmux that
+# match, one new tab each, in the workspace of their org ("<org dir> (HOST)", from the dir
+# under CODE_DIR; outside it: DEFAULT_NAME). The workspace is opened first if needed.
+if [ -n "$WIN" ]; then
+  [ "$HAVE_JQ" = 1 ] || { echo "cmux-rc: jq not found; it is needed to open windows in tabs" >&2; exit 1; }
+  echo "cmux-rc: looking on $HOST for the tmux windows and Claude sessions that match '$WIN'" >&2
+  # One record per match, fields split by \037: kind, target, window name, dir, org, and for a
+  # window the attached session that shows it now (then a new tab would only repeat it).
+  found=$(on_host "$WIN" "$TMUX_WIN" 2>/dev/null <<'REMOTE'
+want=${1:l} s=$'\037'
+xpath $2
+print ok
+[[ -x $REPLY ]] || print notmuxwin
+# The current window of each attached session, by group (or session) and index.
+export SHOWN=$(tmux list-sessions -F "#{session_group}$s#{session_name}$s#{session_attached}$s#{window_index}" 2>/dev/null |
+  awk -F"$s" '$3 > 0 { print (($1 != "") ? $1 : $2) FS $4 FS $2 }')
+export CODE=$code/ DNAME=$dname
+# As in --list: each path from its own call, made printable with ${(V)}.
+tmux list-windows -a -F "#{session_name}$s#{window_index}$s#{window_name}$s#{session_group}$s#{window_id}" 2>/dev/null |
+  while IFS=$s read -r sn wi wn sg wid; do
+    p=$(tmux display-message -p -t "$wid" '#{pane_current_path}' 2>/dev/null; print x)
+    p=${p%x}; p=${p%$'\n'}
+    print -r -- "$sn$s$wi$s$wn$s${(V)p}$s$sg"
+  done |
+  awk -F"$s" -v w="$want" '
+    BEGIN { m = split(ENVIRON["SHOWN"], L, "\n")
+            for (i = 1; i <= m; i++) { split(L[i], f, FS); by[f[1] FS f[2]] = f[3] }
+            c = ENVIRON["CODE"] }
+    NF == 5 { g = ($5 != "") ? $5 : $1; k = g FS $2
+      # tmux-win: an exact SESSION:INDEX (any session of the group) selects only that window.
+      if (tolower($1 ":" $2) == w) { exact[k] = 1; nx++ }
+      # The target is the base session, named like its group, else the first one listed.
+      if (!(k in base) || $1 == g) base[k] = $1
+      if (!(k in name)) { idx[k] = $2; name[k] = $3; path[k] = $4; order[++n] = k } }
+    END { for (i = 1; i <= n; i++) { k = order[i]; p = path[k]
+            if (!(nx ? (k in exact) : index(tolower(name[k] " " base[k] " " p), w))) continue
+            org = ENVIRON["DNAME"]
+            if (index(p, c) == 1) { org = substr(p, length(c) + 1); sub(/\/.*/, "", org); gsub(/[.:]/, "_", org) }
+            print "win" FS base[k] ":" idx[k] FS name[k] FS p FS org FS by[k] } }'
+# A SESSION:INDEX names a window only.
+if [[ $want != *:<-> && -n $tui ]]; then
+  for id in $($tui --session $tuis --json terminal list 2>/dev/null | jq -r '.[] | select(.running) | .id'); do
+    $tui --session $tuis --json terminal $id process show 2>/dev/null |
+      jq -r --arg id $id --arg w "$want" --arg c "$code/" --arg o "$dname" '
+        select((.foreground_executable // "") | test("claude"))
+        | (.foreground_cwd // "") as $d | select($d | ascii_downcase | contains($w))
+        | ($d | ltrimstr($c)) as $r
+        | (if $r == $d then $o else ($r | split("/")[0] | gsub("[.:]"; "_")) end) as $org
+        | [ "claude", $id, "claude", $d, $org, "" ] | join("\u001f")'
+  done
+fi
+true
+REMOTE
+  ) || found=
+  [ "${found%%$'\n'*}" = ok ] || { echo "cmux-rc: could not read the windows of '$HOST' over ssh" >&2; exit 1; }
+  found=${found#ok}; found=${found#$'\n'}
+  have_win=1
+  if [ "${found%%$'\n'*}" = notmuxwin ]; then have_win=0; found=${found#notmuxwin}; found=${found#$'\n'}; fi
+  [ -n "$found" ] || { echo "cmux-rc: no tmux window or Claude session on $HOST matches '$WIN' (cmux-rc --list shows the windows)" >&2; exit 1; }
+  rc=0
+  # One workspace per org, in the order found. fd 3 and 4: the cmux and ssh calls inside must not
+  # read the lists.
+  while IFS= read -r -u 3 org; do
+    SESSION="$org ($HOST)"
+    ref=$(workspace_ref true) done_ids=
+    if [ -z "$ref" ]; then
+      arg=$org; [ "$org" = "$DEFAULT_NAME" ] && arg=
+      # The child writes the Claude sessions it did reattach to this file: only those get no tab.
+      ids_file=$(mktemp "${TMPDIR:-/tmp}/cmux-rc.XXXXXX")
+      # shellcheck disable=SC2086 # no argument for the default session
+      CMUX_RC_CHILD=1 CMUX_RC_QUIET=1 CMUX_RC_REATTACHED_FILE=$ids_file "$0" --host "$HOST" $arg </dev/null ||
+        { echo "cmux-rc: could not open '$SESSION'" >&2; rm -f "$ids_file"; rc=1; continue; }
+      done_ids=" $(tr '\n' ' ' <"$ids_file") "
+      rm -f "$ids_file"
+      ref=$(workspace_ref true)
+      [ -n "$ref" ] || { echo "cmux-rc: no workspace '$SESSION' after opening it" >&2; rc=1; continue; }
+    fi
+    while IFS=$'\037' read -r -u 4 kind target wname wpath worg wshown; do
+      [ "$worg" = "$org" ] || continue
+      if [ "$kind" = win ]; then
+        label="window '$target' ($wname, $wpath)"
+        if [ -n "$wshown" ]; then echo "cmux-rc: $label: already on screen (tmux session '$wshown'), no new tab" >&2; continue; fi
+        [[ $target =~ $win_re ]] || { echo "cmux-rc: $label: name not supported, skipped" >&2; rc=1; continue; }
+        [ "$have_win" = 1 ] || { echo "cmux-rc: $label: no tmux-win at $TMUX_WIN on $HOST; run cmux-rc --host-install" >&2; rc=1; continue; }
+        if open_tab "$ref" "$(rpath_word "$TMUX_WIN") $(sq "$target")"; then echo "cmux-rc: $label: new tab in '$SESSION'" >&2
+        else echo "cmux-rc: $label: could not open a tab" >&2; rc=1; fi
+      else
+        label="Claude $target ($wpath)"
+        # A workspace opened just now has reattached the Claude sessions of its dir: no second tab.
+        case "$done_ids" in *" $target "*) echo "cmux-rc: $label: reattached by the new workspace" >&2; continue ;; esac
+        [[ $target =~ ^term_[0-9a-f]+$ ]] || continue
+        if open_tab "$ref" "$(tui_attach_cmd "$target")"; then
+          echo "cmux-rc: $label: new tab in '$SESSION' (if it is open in another tab too, both show it)" >&2
+        else echo "cmux-rc: $label: could not open a tab" >&2; rc=1; fi
+      fi
+    done 4<<<"$found"
+    CMUX_QUIET=1 cmux workspace select "$ref" >/dev/null </dev/null || true
+  done 3< <(cut -d$'\037' -f5 <<<"$found" | awk '!seen[$0]++')
+  exit $rc
+fi
+
+# --- --mirror --------------------------------------------------------------------------------
+if [ "$MIRROR" = 1 ]; then
+  if [ "$HAVE_JQ" = 0 ]; then
+    echo "cmux-rc: jq not found, so the script cannot select '$SESSION'; select it in the sidebar" >&2
+    cmux ssh-tmux "$HOST"
+    LAUNCH_NOTE="'$SESSION': mirrored with cmux ssh-tmux (select it in the sidebar)"
+    report
+    exit 0
+  fi
+  # `cmux ssh-tmux` focuses the host's first mirrored session, not the new one. Mirror in the
+  # background, then select the workspace with the session's title. A new session can take a
+  # moment to show up in the mirror. Do not rename a mirrored workspace in cmux: cmux then
+  # renames the tmux session too.
+  cmux ssh-tmux "$HOST" --no-focus
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    ref=$(workspace_ref false)
+    if [ -n "$ref" ]; then
+      cmux workspace select "$ref"
+      LAUNCH_NOTE="'$SESSION': mirrored with cmux ssh-tmux and selected workspace $ref"
+      report
+      exit 0
+    fi
+    sleep 0.5
+  done
+  echo "cmux-rc: no workspace '$SESSION' in this cmux window; select it in the sidebar" >&2
+  LAUNCH_NOTE="'$SESSION': mirrored with cmux ssh-tmux, but no workspace with that title showed up"
+  report
+  exit 0
+fi
+
+# --- the split workspace ---------------------------------------------------------------------
+if [ "$HAVE_JQ" = 1 ]; then
+  if [ -n "$(workspace_ref false)" ]; then
+    echo "cmux-rc: another workspace titled '$SESSION' (a tmux mirror?) is in the sidebar and can limit the window size; closing a mirror only detaches it" >&2
+  fi
+  ref=$(workspace_ref true)
+  if [ -n "$ref" ]; then
+    LAUNCH_NOTE="'$SESSION': selected the workspace already open ($ref); nothing new was opened"
+    report
+    exec cmux workspace select "$ref"
+  fi
+else
+  echo "cmux-rc: jq not found, so the script cannot find an open '$SESSION'; opening a new workspace" >&2
+fi
+
+# A `cmux ssh` workspace: new terminals, tabs and splits open on the host, and it still takes a
+# browser pane. `--command` is typed into the host's interactive shell, which stays when tmux
+# detaches. "=" makes tmux match the name exactly. Single quotes, not printf %q: zsh reads an
+# unquoted leading "=" as =cmd.
+out=$(CMUX_QUIET=1 cmux ssh "$HOST" --name "$SESSION" --focus \
+  --command "tmux attach -t $(sq "=$SESSION")")
+[[ $out =~ (workspace:[0-9]+) ]] || { echo "cmux-rc: unexpected cmux ssh output: $out" >&2; exit 1; }
+WS=${BASH_REMATCH[1]}
+# cmux 0.65.2 accepts `cmux ssh --name` but the workspace comes out as "workspace-N" (the name is
+# ignored or reset when the SSH terminal starts). Rename it, and re-check for a few seconds in
+# case the title is reset again, so the lookup above finds the workspace next time.
+rename_ws() { CMUX_QUIET=1 cmux rename-workspace --workspace "$WS" "$SESSION" >/dev/null 2>&1; }
+ws_title() {
+  CMUX_QUIET=1 cmux workspace list --json |
+    jq -r --arg w "$WS" '[.workspaces[] | select(.ref == $w) | .title][0] // ""'
+}
+if [ "$HAVE_JQ" = 1 ]; then
+  ok=0
+  for _ in 1 2 3 4 5 6 7 8; do
+    if [ "$(ws_title)" = "$SESSION" ]; then ok=1; else ok=0; rename_ws || true; fi
+    sleep 0.5
+  done
+  [ "$ok" = 1 ] || [ "$(ws_title)" = "$SESSION" ] || echo "cmux-rc: workspace $WS is still not titled '$SESSION'; rename it by hand (cmux rename-workspace --workspace $WS '$SESSION') or the next run opens a duplicate" >&2
+else
+  rename_ws || echo "cmux-rc: could not rename workspace $WS to '$SESSION'; the next run opens a duplicate" >&2
+fi
+if [ -z "$ORG" ]; then url=$DEFAULT_BROWSER_URL; else url=${BROWSER_URL//\{org\}/${SESSION% ("$HOST")}}; fi
+if [ -n "$url" ]; then
+  CMUX_QUIET=1 cmux new-pane --type browser --direction right --workspace "$WS" --url "$url" >/dev/null ||
+    echo "cmux-rc: could not open the browser pane ($url)" >&2
+fi
+
+# Reattach the Claude sessions that outlived an earlier workspace: extra cmux tabs and splits of
+# a `cmux ssh` workspace run in terminals of the host's cmux-tui server, and keep running after
+# the workspace is closed. `cmux-tui attach --terminal` shows one of them.
+if [ "$HAVE_JQ" = 1 ] && [ -n "$TUI" ] && [ -n "${DIR:-}" ]; then
+  ids=$(on_host "$DIR" 2>/dev/null <<'REMOTE'
+dir=$1
+[[ -n $tui ]] || exit 0
+for id in $($tui --session $tuis --json terminal list | jq -r '.[] | select(.running) | .id'); do
+  $tui --session $tuis --json terminal $id process show 2>/dev/null | jq -r --arg id $id --arg d "$dir" '
+    select((.foreground_executable // "") | test("claude"))
+    | select((.foreground_cwd // "") | (. == $d or startswith($d + "/"))) | $id'
+done
+REMOTE
+  ) || ids=
+  for id in $ids; do
+    [[ $id =~ ^term_[0-9a-f]+$ ]] || continue
+    if open_tab "$WS" "$(tui_attach_cmd "$id")"; then
+      REATTACHED="$REATTACHED $id"; echo "cmux-rc: reattached Claude session $id" >&2
+    else
+      echo "cmux-rc: no new tab for Claude session $id" >&2
+    fi
+  done
+fi
+
+# For a parent run (--tabs): the Claude sessions this run did reattach.
+if [ -n "${CMUX_RC_REATTACHED_FILE:-}" ]; then
+  for id in $REATTACHED; do printf '%s\n' "$id"; done >"$CMUX_RC_REATTACHED_FILE" || true
+fi
+LAUNCH_NOTE="'$SESSION': opened new workspace $WS (tmux on the left${url:+, browser on the right})"
+report
