@@ -155,3 +155,9 @@ rc() { run "$ROOT/bin/cmux-rc" "$@"; }
   CMUX_RC_HOST=h CMUX_RC_SKIP_CMUX_CHECK=1 STUB_CMUX_VERSION="cmux 2.0.0 (x; ghostty y)" rc --ssh
   [ "$status" -eq 0 ]
 }
+
+@test "a bare name that is no dir attaches in the terminal under cmux 2" {
+  CMUX_RC_HOST=h STUB_CMUX_VERSION="cmux 2.0.0 (x; ghostty y)" STUB_SSH_RC=3 rc api-server </dev/null
+  [[ $output != *"cmux-rc needs cmux 0.x"* ]]
+  [[ $output == *"a window needs a terminal"* ]]   # it got to the window path
+}
