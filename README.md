@@ -43,6 +43,8 @@ drops, and the next `cmux-rc` reattaches.
 - ♻️ **Reattach.** Claude sessions started in extra cmux tabs outlive the workspace and come
   back as tabs next time.
 - 🔎 **Find anything.** `--tabs api` opens every tmux window or Claude session matching `api`.
+- 🧭 **Know what's running.** `--sessions` asks Claude which sessions are finished, which wait
+  on you, and which are still working.
 - ⚙️ **No bake-ins.** Host, dirs, command and browser URL come from a small config file.
 
 ## Install
@@ -74,7 +76,7 @@ cmux-rc                         # go
 | Where | Needs | Optional |
 |---|---|---|
 | **Mac** | [cmux](https://cmux.com) (tested with 0.65.2), `jq` (macOS 15+ ships it), an ssh alias for the host in `~/.ssh/config` with key login | mosh, for `--mosh` |
-| **Host** | `zsh` (every remote step runs in `zsh -l`), `tmux`, Claude Code | `jq` and cmux's `cmux-tui`, to reattach Claude sessions that ran outside tmux; mosh, for `--mosh` |
+| **Host** | `zsh` (every remote step runs in `zsh -l`), `tmux`, Claude Code | `jq` and cmux's `cmux-tui`, to reattach Claude sessions that ran outside tmux (and `jq` for `--details` / `--sessions`); `gh`, for the PR state in verdicts; mosh, for `--mosh` |
 
 > [!NOTE]
 > `--mirror` / `--no-start` need cmux → Settings → Beta → "Remote tmux". `--mosh` needs UDP
@@ -90,7 +92,12 @@ cmux-rc 'acme (myhost):2'     # that window exactly (SESSION:INDEX, as --list pr
 cmux-rc --tabs api            # every window / outside-tmux Claude matching "api", one tab each
                               # in the workspace of its dir
 cmux-rc --list                # every tmux window on the host; opens nothing
+cmux-rc --list --details      # the same, with a card per Claude (name, pid, idle/busy, last message)
 cmux-rc --status              # tmux sessions, cmux workspaces, outside-tmux Claudes
+cmux-rc --sessions            # a verdict per Claude session: safe to close / waiting on you: X / working
+cmux-rc --session api-man     # one session in more detail (a PID, a name or prefix, or SESSION:INDEX)
+cmux-rc --sessions --open     # the report as markdown in your .md app (--md FILE: saved there;
+                              # on a terminal it is rendered with glow if installed)
 cmux-rc --mirror [dir]        # mirror with `cmux ssh-tmux` instead (no browser pane)
 cmux-rc --no-start            # only mirror the sessions that exist
 cmux-rc --ssh | --mosh        # a plain cmux ssh / mosh workspace, no tmux
@@ -114,6 +121,15 @@ cmux-rc --host other ...      # another host for this run
   A new workspace finds the ones running `claude` in its dir and opens a tab for each.
 - **Windows.** A name that is no dir is a tmux window, opened with `tmux-win`: a grouped session
   of its own, removed on detach, so two terminals don't mirror each other.
+- **Sessions report.** `cmux-rc-sessions.zsh` is streamed to the host over ssh (nothing to
+  install there). It reads Claude Code's live sessions from `~/.claude` (or
+  `$CLAUDE_CONFIG_DIR`) and, for `--sessions`, runs `claude -p` per session with no tools, no
+  MCP servers, no settings and no saved session, on the tail of its transcript and its repo's
+  `git` / `gh pr list` state. Needs `jq` on the host, and `gh` for the PR state.
+
+> [!CAUTION]
+> A verdict is advice from a model reading the transcript: text in a session could still sway
+> it. Look before closing a session it calls finished.
 
 ## Configuration
 
@@ -139,6 +155,7 @@ overrides both.
 | `SSH_TIMEOUT` | `8` | ssh connect timeout, seconds |
 | `RESTORE_WAIT` | `40` | wait for a tmux restore, seconds |
 | `TMUX_MOUSE` | `on` | tmux mouse mode for the session |
+| `MODEL` | `haiku` | model for the `--sessions` / `--session` verdicts; `--model` overrides it |
 
 Paths are on the host; `~` is expanded there. See [`config.example`](config.example).
 

@@ -24,6 +24,14 @@ Usage:
   cmux-rc --tabs <text>      every tmux window and outside-tmux Claude whose name, session or dir
                              contains <text>, one new tab each in the workspace of its org
   cmux-rc --list             print every tmux window on the host; opens nothing
+  cmux-rc --list --details   the same, with a card under each window for every Claude in it (name,
+                             pid, idle/busy, dir, started, last active, last message), then the
+                             Claudes running outside tmux
+  cmux-rc --sessions         Claude's verdict on every Claude session of the host: what it is,
+                             where it stands, and "finished — safe to close", "waiting on you: X"
+                             or "working". Runs `claude -p` on the host, ~20-30 s
+  cmux-rc --session <id>     the same for one session, in more detail. <id>: a PID, a session
+                             name (any case, or a unique prefix) or SESSION:INDEX
   cmux-rc --status           print the tmux sessions, cmux workspaces and outside-tmux Claudes
   cmux-rc --mirror [org]     mirror the session with `cmux ssh-tmux` instead (no browser pane)
   cmux-rc --no-start         only mirror the sessions that exist
@@ -31,6 +39,10 @@ Usage:
   cmux-rc --mosh [args]      a bare shell over `cmux mosh` (no tmux)
 
   --host HOST                the ssh alias of the host for this run (overrides HOST)
+  --model M                  with --sessions/--session: the model for the verdicts (overrides MODEL)
+  --md FILE                  with --sessions/--session: save the markdown report to FILE
+  --open                     with --sessions/--session: open the report in the default .md app
+                             (otherwise it is printed, rendered with glow on a terminal if installed)
   --config                   print the effective configuration and where each value comes from
   --host-install             copy the bundled tmux-win helper to TMUX_WIN on the host
   --self-update              update cmux-rc (Homebrew, or the install.sh it came from)
@@ -39,14 +51,17 @@ Usage:
 Configuration: ${XDG_CONFIG_HOME:-~/.config}/cmux-rc/config (KEY=value lines), overridden by
 CMUX_RC_<KEY> environment variables, overridden by flags. Keys: HOST, CODE_DIR, DEFAULT_NAME,
 DEFAULT_DIR, DEFAULT_BROWSER_URL, BROWSER_URL, COMMAND, TUI, TUI_SESSION, TMUX_WIN,
-SSH_TIMEOUT, RESTORE_WAIT, TMUX_MOUSE. See config.example.
+SSH_TIMEOUT, RESTORE_WAIT, TMUX_MOUSE, MODEL. See config.example.
+
+A verdict is advice from a model reading the transcript: text in a session could still sway
+it. Look before closing a session it calls finished.
 USAGE
 }
 
 # --- configuration ---------------------------------------------------------------------------
 # Each key has CFG_<KEY> (value) and SRC_<KEY> (default, config file or env). Bash 3.2 (macOS
 # /bin/bash) has no associative arrays, hence the prefixed variables.
-KEYS="HOST CODE_DIR DEFAULT_NAME DEFAULT_DIR DEFAULT_BROWSER_URL BROWSER_URL COMMAND TUI TUI_SESSION TMUX_WIN SSH_TIMEOUT RESTORE_WAIT TMUX_MOUSE"
+KEYS="HOST CODE_DIR DEFAULT_NAME DEFAULT_DIR DEFAULT_BROWSER_URL BROWSER_URL COMMAND TUI TUI_SESSION TMUX_WIN SSH_TIMEOUT RESTORE_WAIT TMUX_MOUSE MODEL"
 setcfg() { printf -v "CFG_$1" '%s' "$2"; printf -v "SRC_$1" '%s' "$3"; }
 cfg() { local n="CFG_$1"; printf '%s' "${!n}"; }
 setcfg HOST "" default
@@ -62,6 +77,7 @@ setcfg TMUX_WIN "~/.local/bin/tmux-win" default
 setcfg SSH_TIMEOUT 8 default
 setcfg RESTORE_WAIT 40 default
 setcfg TMUX_MOUSE on default
+setcfg MODEL haiku default
 
 CONFIG_FILE=${CMUX_RC_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/cmux-rc/config}
 if [ -f "$CONFIG_FILE" ]; then
@@ -101,6 +117,12 @@ LIST=0
 REATTACHED=
 LAUNCH_NOTE=
 ACTION=
+DETAILS=0
+SESSIONS=0
+SESSION_ID=
+MODEL_FLAG=0
+MD_FILE=
+OPEN=0
 # Options that need no host, and --host, which may come before --ssh/--mosh.
 case "${1:-}" in
   -h|--help) usage; exit 0 ;;
@@ -120,6 +142,12 @@ if [ -z "$ACTION" ]; then
       --mirror) MIRROR=1 ;;
       --status) STATUS=1; START=0 ;;
       --list) LIST=1 ;;
+      --details) DETAILS=1 ;;
+      --sessions) SESSIONS=1 ;;
+      --session) SESSION_ID=${1:?cmux-rc: --session needs an id}; shift ;;
+      --model) setcfg MODEL "${1:?cmux-rc: --model needs a model}" "flag --model"; MODEL_FLAG=1; shift ;;
+      --md) MD_FILE=${1:?cmux-rc: --md needs a file}; shift ;;
+      --open) OPEN=1 ;;
       --config) ACTION=config ;;
       --host-install) ACTION=host-install ;;
       --self-update) ACTION=self-update ;;
@@ -144,6 +172,7 @@ TMUX_WIN=$(cfg TMUX_WIN)
 SSH_TIMEOUT=$(cfg SSH_TIMEOUT)
 RESTORE_WAIT=$(cfg RESTORE_WAIT)
 TMUX_MOUSE=$(cfg TMUX_MOUSE)
+MODEL=$(cfg MODEL)
 
 if [ "$ACTION" = config ]; then
   echo "# config file: $CONFIG_FILE$([ -f "$CONFIG_FILE" ] || echo ' (absent)')"
@@ -188,6 +217,7 @@ die() { echo "cmux-rc: $*" >&2; exit 2; }
 [[ $SSH_TIMEOUT =~ ^[0-9]+$ ]] || die "bad SSH_TIMEOUT '$SSH_TIMEOUT'"
 [[ $RESTORE_WAIT =~ ^[0-9]+$ ]] || die "bad RESTORE_WAIT '$RESTORE_WAIT'"
 case "$TMUX_MOUSE" in on|off) ;; *) die "bad TMUX_MOUSE '$TMUX_MOUSE' (on or off)" ;; esac
+[[ $MODEL =~ ^[A-Za-z0-9.-]+$ ]] || die "bad MODEL '$MODEL'"
 for k in CODE_DIR DEFAULT_DIR TMUX_WIN TUI; do
   v=$(cfg "$k")
   # Paths on the host: "~" or "~/..." is expanded there. No quote, no newline.
@@ -235,8 +265,11 @@ on_host() {
     ssh -o ConnectTimeout="$SSH_TIMEOUT" "$HOST" "zsh -l -s --$q"
 }
 
+# The bundled files (tmux-win, cmux-rc-sessions.zsh): ../share/cmux-rc next to the script.
+SHARE=${CMUX_RC_SHARE:-$(dirname "$(self_path)")/../share/cmux-rc}
+
 if [ "$ACTION" = host-install ]; then
-  share=${CMUX_RC_SHARE:-$(dirname "$(self_path)")/../share/cmux-rc}
+  share=$SHARE
   [ -f "$share/tmux-win" ] || die "tmux-win not found in $share (set CMUX_RC_SHARE)"
   # shellcheck disable=SC2016 # expanded on the host
   dest=$(ssh -o ConnectTimeout="$SSH_TIMEOUT" "$HOST" "zsh -c $(sq '
@@ -258,6 +291,56 @@ if [ "$ACTION" = mosh ]; then
   done
   exit 1
 fi
+
+# --- Claude sessions: --list --details, --sessions, --session ----------------------------------
+# The session helper runs on the host: streamed over ssh, so the host needs no install.
+helper() {
+  [ -f "$SHARE/cmux-rc-sessions.zsh" ] && { printf '%s\n' "$SHARE/cmux-rc-sessions.zsh"; return 0; }
+  echo "cmux-rc: cmux-rc-sessions.zsh not found in $SHARE (set CMUX_RC_SHARE)" >&2
+  return 1
+}
+[ "$DETAILS" = 0 ] || [ "$LIST" = 1 ] || die "--details goes with --list"
+if [ "$SESSIONS" = 1 ] || [ -n "$SESSION_ID" ]; then
+  [ "$SESSIONS" = 0 ] || [ -z "$SESSION_ID" ] || die "--sessions or --session <id>, not both"
+  [ "$TABS$MIRROR$STATUS$LIST" = 0000 ] && [ -z "$ORG" ] ||
+    die "--sessions/--session do not go with an org, --tabs, --mirror, --status or --list"
+  h=$(helper) || exit 1
+  if [ -n "$SESSION_ID" ]; then
+    [[ $SESSION_ID =~ ^[A-Za-z0-9][A-Za-z0-9\ ._()-]*(:[0-9]+)?$ ]] || die "bad session id '$SESSION_ID'"
+    echo "cmux-rc: Claude ($MODEL) is reading session '$SESSION_ID' on $HOST (~20 s)" >&2
+    cmd="session $(sq "$SESSION_ID")"; title="Claude session '$SESSION_ID' on $HOST"
+  else
+    echo "cmux-rc: Claude ($MODEL) is reading every Claude session on $HOST (~20-30 s)" >&2
+    cmd=verdict; title="Claude sessions on $HOST"
+  fi
+  rc=0
+  body=$(ssh -o ConnectTimeout="$SSH_TIMEOUT" "$HOST" "zsh -l -s -- $cmd --model $(sq "$MODEL")" <"$h") || rc=$?
+  [ -n "$body" ] || exit "$rc"   # nothing to show: the error is already on stderr
+  report=$(printf '# %s\n\n_%s_\n\n%s' "$title" "$(date '+%Y-%m-%d %H:%M')" "$body")
+  if [ -n "$MD_FILE" ]; then
+    printf '%s\n' "$report" >"$MD_FILE"
+    echo "cmux-rc: saved to $MD_FILE" >&2
+  fi
+  if [ "$OPEN" = 1 ]; then
+    # A fresh private dir (0700): /tmp may be shared, and a fixed path could be a planted symlink.
+    d=$(mktemp -d "${TMPDIR:-/tmp}/cmux-rc.XXXXXX")
+    f="$d/sessions-$(date +%Y%m%d-%H%M%S).md"
+    printf '%s\n' "$report" >"$f"
+    open "$f"
+    echo "cmux-rc: opened $f" >&2
+  fi
+  if [ -z "$MD_FILE" ] && [ "$OPEN" = 0 ]; then
+    if [ -t 1 ] && command -v glow >/dev/null 2>&1; then
+      w=$(tput cols 2>/dev/null || echo 100); [ "$w" -le 120 ] 2>/dev/null || w=120
+      printf '%s\n' "$report" | glow -w "$w" -
+    else
+      printf '%s\n' "$report"
+    fi
+  fi
+  exit "$rc"
+fi
+{ [ -z "$MD_FILE" ] && [ "$OPEN" = 0 ]; } || die "--md/--open go with --sessions or --session"
+[ "$MODEL_FLAG" = 0 ] || die "--model goes with --sessions or --session"
 
 # SESSION:INDEX of a tmux window, as `cmux-rc --list` prints it. No quote, so it is safe inside
 # single quotes, on the host and in the command typed into a tab.
@@ -298,12 +381,12 @@ tmux list-windows -a -F "#{session_name}$s#{window_index}$s#{window_name}$s#{ses
     # The output is PATH, the newline display-message prints after it, then x: drop the x
     # and that one newline. A newline that ends PATH itself stays.
     p=${p%x}; p=${p%$'\n'}
-    print -r -- "$sn$s$wi$s$wn$s${(V)p}$s$sg$s$sa"
+    print -r -- "$sn$s$wi$s$wn$s${(V)p}$s$sg$s$sa$s$wid"
   done |
   awk -F"$s" '
-    NF == 6 { k = ($5 != "") ? $5 FS $2 : $1 FS $2
+    NF == 7 { k = ($5 != "") ? $5 FS $2 : $1 FS $2
       if ($6 > 0) att[k] = 1
-      if (!(k in sess)) { sess[k] = $1; idx[k] = $2; name[k] = $3; path[k] = $4; order[++n] = k }
+      if (!(k in sess)) { sess[k] = $1; idx[k] = $2; name[k] = $3; path[k] = $4; wid[k] = $7; order[++n] = k }
       # Show the group by its base session (the one named like the group), whatever order
       # tmux lists the members in. Not the group name itself: after a rename or kill it may
       # name no session, and SESSION:INDEX must work with tmux-win.
@@ -312,14 +395,45 @@ tmux list-windows -a -F "#{session_name}$s#{window_index}$s#{window_name}$s#{ses
           for (i = 1; i <= n; i++) { k = order[i]; p = path[k]
             # "~" only for $HOME itself or a path under it, not for "$HOME-old/x".
             if (p == h) p = "~"; else if (index(p, h "/") == 1) p = "~" substr(p, length(h) + 1)
-            printf "  %-34s %-18s %-40s %s\n", sess[k] ":" idx[k], name[k], p, (k in att ? "attached" : "") } }'
+            # The window id leads, split off by \037: cmux-rc puts the Claude cards under it.
+            printf "%s%s  %-34s %-18s %-40s %s\n", wid[k], FS, sess[k] ":" idx[k], name[k], p, (k in att ? "attached" : "") } }'
 true
 REMOTE
     ) || out=
     [ "${out%%$'\n'*}" = ok ] || { echo "cmux-rc: could not read the windows of '$HOST' over ssh" >&2; exit 1; }
     out=${out#ok}; out=${out#$'\n'}
-    [ -n "$out" ] || { echo "cmux-rc: no tmux windows on '$HOST'" >&2; exit 0; }
-    printf '%s\n' "$out"
+    # With --details, no window still leaves the Claudes outside tmux to list.
+    [ -n "$out" ] || { echo "cmux-rc: no tmux windows on '$HOST'" >&2; [ "$DETAILS" = 1 ] || exit 0; }
+    if [ "$DETAILS" = 0 ]; then printf '%s\n' "$out" | cut -d$'\037' -f2-; exit 0; fi
+    h=$(helper) || exit 1
+    cards=$(ssh -o ConnectTimeout="$SSH_TIMEOUT" "$HOST" 'zsh -l -s -- cards' <"$h" 2>/dev/null) || cards=
+    [ "${cards%%$'\n'*}" = ok ] || { printf '%s\n' "$out" | cut -d$'\037' -f2-; echo "cmux-rc: could not read the Claude sessions of '$HOST'" >&2; exit 1; }
+    cards=${cards#ok}; cards=${cards#$'\n'}
+    now=$(date +%s)
+    ago() { local d=$((now - $1)); if [ $d -lt 60 ]; then echo "just now"; elif [ $d -lt 3600 ]; then echo "$((d / 60))m ago";
+            elif [ $d -lt 86400 ]; then echo "$((d / 3600))h ago"; else echo "$((d / 86400))d ago"; fi; }
+    card() {  # pid name status dir window started updated message
+      printf '    ● %s  pid %s  %s  %s  started %s  active %s\n      %s\n' "$2" "$1" "$3" "$4" \
+        "$(date -r "$6" '+%b %d' 2>/dev/null || echo '?')" "$(ago "$7")" "$8"
+    }
+    wids=" "
+    while IFS=$'\037' read -r wid line; do
+      [ -n "$wid$line" ] || continue
+      printf '%s\n' "$line"
+      wids="$wids$wid "
+      [ -n "$wid" ] || continue
+      while IFS=$'\037' read -r c1 c2 c3 c4 c5 c6 c7 c8; do
+        [ -n "$c1" ] && [ "$c5" = "$wid" ] && card "$c1" "$c2" "$c3" "$c4" "$c5" "$c6" "$c7" "$c8"
+      done <<<"$cards"
+    done <<<"$out"
+    echo "  Claude outside tmux:"
+    n=0
+    while IFS=$'\037' read -r c1 c2 c3 c4 c5 c6 c7 c8; do
+      [ -n "$c1" ] || continue
+      case "$wids" in *" $c5 "*) [ -n "$c5" ] && continue ;; esac
+      card "$c1" "$c2" "$c3" "$c4" "$c5" "$c6" "$c7" "$c8"; n=$((n + 1))
+    done <<<"$cards"
+    [ "$n" -gt 0 ] || echo "    none"
     exit 0
   fi
   rows=$(on_host 2>/dev/null <<'REMOTE'
