@@ -31,3 +31,6 @@ TMUX_WIN=~/.local/bin/tmux-win
 SSH_TIMEOUT=8
 RESTORE_WAIT=40
 TMUX_MOUSE=on
+
+# Model for the --sessions / --session verdicts (`claude -p --model` on the host).
+MODEL=haiku

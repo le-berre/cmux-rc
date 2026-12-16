@@ -13,6 +13,7 @@ jobs:
       - run: brew install shellcheck bats-core
       - run: shellcheck bin/cmux-rc share/cmux-rc/tmux-win install.sh test/stubs/*
       - run: bats test/
+      - run: zsh -n share/cmux-rc/cmux-rc-sessions.zsh && zsh test/sessions.zsh
   pr-title:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest

@@ -1,7 +1,7 @@
 #!/bin/sh
 # install.sh — install or update cmux-rc from its latest GitHub release.
 #   curl -fsSL https://raw.githubusercontent.com/le-berre/cmux-rc/main/install.sh | sh
-# PREFIX (default ~/.local) gets bin/cmux-rc and share/cmux-rc/tmux-win.
+# PREFIX (default ~/.local) gets bin/cmux-rc and share/cmux-rc/ (tmux-win, cmux-rc-sessions.zsh).
 # VERSION=v0.1.0 installs that tag instead of the latest release.
 # SPDX-License-Identifier: MIT
 set -eu
@@ -26,6 +26,8 @@ for d in "$tmp"/*/; do src=${d%/}; break; done
 mkdir -p "$PREFIX/bin" "$PREFIX/share/cmux-rc"
 install -m 755 "$src/bin/cmux-rc" "$PREFIX/bin/cmux-rc"
 install -m 755 "$src/share/cmux-rc/tmux-win" "$PREFIX/share/cmux-rc/tmux-win"
+# Streamed to the host by --list --details, --sessions and --session.
+[ ! -f "$src/share/cmux-rc/cmux-rc-sessions.zsh" ] || install -m 644 "$src/share/cmux-rc/cmux-rc-sessions.zsh" "$PREFIX/share/cmux-rc/cmux-rc-sessions.zsh"
 echo "cmux-rc $VERSION installed in $PREFIX/bin"
 case ":$PATH:" in *":$PREFIX/bin:"*) ;; *) echo "note: $PREFIX/bin is not on your PATH" ;; esac
 echo "next: set HOST in ~/.config/cmux-rc/config, then run: cmux-rc --host-install"
