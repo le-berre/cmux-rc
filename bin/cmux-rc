@@ -281,6 +281,22 @@ if [ "$ACTION" = host-install ]; then
   exit 0
 fi
 
+# need_cmux_0: stop if the local cmux is cmux 2 ("cmux-next"). Its CLI dropped the verbs this
+# script drives (ssh-tmux, mosh, workspace:N refs, `workspace list --json` .remote). Its
+# `--version` line reads "cmux VERSION (COMMIT; ghostty COMMIT)", and VERSION can be the
+# internal 0.x crate version, so the format is checked too, not the major number alone.
+# 0.x prints "cmux 0.65.2 (113) [COMMIT]". CMUX_RC_SKIP_CMUX_CHECK=1 skips the check.
+need_cmux_0() {
+  [ "${CMUX_RC_SKIP_CMUX_CHECK:-}" = 1 ] && return 0
+  local v
+  v=$(cmux --version 2>/dev/null | head -n 1) || v=
+  [ -n "$v" ] || return 0   # no answer: let the cmux call itself report the problem
+  if [[ $v == *ghostty* || $v =~ ^cmux\ ([1-9][0-9]*)\. ]]; then
+    die "this cmux is not supported ($v): cmux-rc needs cmux 0.x; cmux 2 removed \`cmux ssh-tmux\` and the CLI forms this script uses. --list, --sessions, --session and --host-install still work."
+  fi
+}
+
+if [ "$ACTION" = ssh ] || [ "$ACTION" = mosh ]; then need_cmux_0; fi
 if [ "$ACTION" = ssh ]; then exec cmux ssh "$HOST" --name "$HOST" "$@"; fi
 # In cmux 0.65.2 creating a mosh workspace fails now and then with "Failed to write to socket
 # (Broken pipe)" and leaves no workspace, so retry. mosh needs UDP to the host.
@@ -359,6 +375,9 @@ elif [[ $ORG =~ $win_re ]]; then
 elif [[ -n "$ORG" && ! "$ORG" =~ ^[A-Za-z0-9\ ._-]*[A-Za-z0-9][A-Za-z0-9\ ._-]*$ ]]; then
   die "bad org name '$ORG'"
 fi
+# Every path below drives cmux, except --list, --status (it says when cmux does not answer) and
+# a window attached in this terminal.
+if [ "$LIST" = 0 ] && [ "$STATUS" = 0 ] && { [ -z "$WIN" ] || [ "$TABS" = 1 ]; }; then need_cmux_0; fi
 
 # --- all sessions / --list -------------------------------------------------------------------
 # No org, no --mirror/--no-start/--status: open every session the host has, one workspace each.

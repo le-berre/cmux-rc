@@ -75,8 +75,18 @@ cmux-rc                         # go
 
 | Where | Needs | Optional |
 |---|---|---|
-| **Mac** | [cmux](https://cmux.com) (tested with 0.65.2), `jq` (macOS 15+ ships it), an ssh alias for the host in `~/.ssh/config` with key login | mosh, for `--mosh` |
+| **Mac** | [cmux](https://cmux.com) **0.x** (tested with 0.65.2; cmux 2 is not supported, see below), `jq` (macOS 15+ ships it), an ssh alias for the host in `~/.ssh/config` with key login | mosh, for `--mosh` |
 | **Host** | `zsh` (every remote step runs in `zsh -l`), `tmux`, Claude Code | `jq` and cmux's `cmux-tui`, to reattach Claude sessions that ran outside tmux (and `jq` for `--details` / `--sessions`); `gh`, for the PR state in verdicts; mosh, for `--mosh` |
+
+> [!WARNING]
+> **cmux 2.0 (2026-12-16) is not supported.** cmux 2 is a rewrite with a new CLI that
+> drops the old one: `cmux ssh-tmux`, `cmux mosh`, `workspace:N` refs and the remote-tmux
+> fields of `cmux workspace list --json` are gone. cmux-rc checks `cmux --version` and stops
+> with an error under cmux 2. Stay on cmux 0.x (do not accept the 2.0 update in the app) to
+> keep the workspaces and mirrors. `--list`, `--sessions`, `--session`, `--config` and
+> `--host-install` do not use the local cmux and still work. cmux 2 has its own remote
+> hosts (`cmux host enable` on the host, over Tailscale) that show a host's cmux sessions
+> in the sidebar, but not its tmux sessions. `CMUX_RC_SKIP_CMUX_CHECK=1` turns the check off.
 
 > [!NOTE]
 > `--mirror` / `--no-start` need cmux → Settings → Beta → "Remote tmux". `--mosh` needs UDP

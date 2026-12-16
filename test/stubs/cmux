@@ -1,5 +1,6 @@
 #!/bin/bash
 printf 'cmux %s\n' "$*" >>"${STUB_LOG:-/dev/null}"
+[ "$1" = --version ] && { printf '%s\n' "${STUB_CMUX_VERSION:-cmux 0.65.2 (113) [0123abc]}"; exit 0; }
 case "$1 $2" in
   "workspace list") echo '{"workspaces":[]}' ;;
   "tree --json") echo '{"windows":[]}' ;;
