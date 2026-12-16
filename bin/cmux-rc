@@ -262,18 +262,19 @@ fi
 # SESSION:INDEX of a tmux window, as `cmux-rc --list` prints it. No quote, so it is safe inside
 # single quotes, on the host and in the command typed into a tab.
 win_re='^[A-Za-z0-9][A-Za-z0-9 ._()-]*:[0-9]+$'
-if [[ $ORG =~ $win_re ]]; then
-  WIN=$ORG
-  [ "$MIRROR" = 0 ] || die "--mirror takes an org, not a window"
-# At least one letter or digit: a name of only "-" and "_" would match every dir.
-elif [[ -n "$ORG" && ! "$ORG" =~ ^[A-Za-z0-9_-]*[A-Za-z0-9][A-Za-z0-9_-]*$ ]]; then
-  die "bad org name '$ORG'"
-fi
-# --tabs always searches the windows: the text is not looked up as an org dir.
 if [ "$TABS" = 1 ]; then
+  # --tabs always searches the windows: the text is not looked up as an org dir, and may be any
+  # text (it reaches the host as a quoted argument), e.g. a Claude version such as 2.1.325.
   [ -n "$ORG" ] || die "--tabs needs a text to look for, e.g. --tabs api-server"
+  [[ ! $ORG =~ [[:cntrl:]] ]] || die "bad --tabs text"
   [ "$MIRROR" = 0 ] && [ "$STATUS" = 0 ] && [ "$LIST" = 0 ] || die "--tabs does not go with --mirror, --status or --list"
   WIN=$ORG
+elif [[ $ORG =~ $win_re ]]; then
+  WIN=$ORG
+  [ "$MIRROR" = 0 ] || die "--mirror takes an org, not a window"
+# At least one letter or digit: a name of only "-", "_", "." or spaces would match every dir.
+elif [[ -n "$ORG" && ! "$ORG" =~ ^[A-Za-z0-9\ ._-]*[A-Za-z0-9][A-Za-z0-9\ ._-]*$ ]]; then
+  die "bad org name '$ORG'"
 fi
 
 # --- all sessions / --list -------------------------------------------------------------------
@@ -347,8 +348,7 @@ REMOTE
   rc=0
   for org in "${plan[@]}"; do
     [ "$org" = @default ] && org=
-    # shellcheck disable=SC2086 # no argument for the default session
-    CMUX_RC_CHILD=1 CMUX_RC_QUIET=1 "$0" --host "$HOST" $org || { echo "cmux-rc: '${org:-$DEFAULT_NAME}' failed" >&2; rc=1; }
+    CMUX_RC_CHILD=1 CMUX_RC_QUIET=1 "$0" --host "$HOST" ${org:+"$org"} || { echo "cmux-rc: '${org:-$DEFAULT_NAME}' failed" >&2; rc=1; }
   done
   CMUX_RC_CHILD=1 "$0" --host "$HOST" --status || true
   exit $rc
@@ -612,8 +612,7 @@ REMOTE
       arg=$org; [ "$org" = "$DEFAULT_NAME" ] && arg=
       # The child writes the Claude sessions it did reattach to this file: only those get no tab.
       ids_file=$(mktemp "${TMPDIR:-/tmp}/cmux-rc.XXXXXX")
-      # shellcheck disable=SC2086 # no argument for the default session
-      CMUX_RC_CHILD=1 CMUX_RC_QUIET=1 CMUX_RC_REATTACHED_FILE=$ids_file "$0" --host "$HOST" $arg </dev/null ||
+      CMUX_RC_CHILD=1 CMUX_RC_QUIET=1 CMUX_RC_REATTACHED_FILE=$ids_file "$0" --host "$HOST" ${arg:+"$arg"} </dev/null ||
         { echo "cmux-rc: could not open '$SESSION'" >&2; rm -f "$ids_file"; rc=1; continue; }
       done_ids=" $(tr '\n' ' ' <"$ids_file") "
       rm -f "$ids_file"

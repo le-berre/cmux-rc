@@ -18,7 +18,7 @@ tmux-win — find a tmux window by name and open it in a new session, or list th
 
 Usage:
   tmux-win -l [TEXT]          List the open windows. With TEXT, list only the matches.
-  tmux-win [-d] [--cmux] TEXT Open the window that matches TEXT in a new session, and attach to it.
+  tmux-win [-d|--cmux] TEXT   Open the window that matches TEXT in a new session, and attach to it.
   tmux-win -h                 Show this help.
 
 TEXT matches the window name, the session name or the directory of the active pane.
@@ -37,12 +37,19 @@ USAGE
 }
 
 LIST=0 CMUX=0 DETACH=0
-case "${1:-}" in
-  -h|--help) usage; exit 0 ;;
-  -l|--list) LIST=1; shift ;;
-  --cmux) CMUX=1; shift ;;
-  -d) DETACH=1; shift ;;
-esac
+# Options in any order, before TEXT; "--" ends them.
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h|--help) usage; exit 0 ;;
+    -l|--list) LIST=1; shift ;;
+    --cmux) CMUX=1; shift ;;
+    -d) DETACH=1; shift ;;
+    --) shift; break ;;
+    -?*) echo "tmux-win: unknown option '$1'" >&2; usage >&2; exit 2 ;;
+    *) break ;;
+  esac
+done
+if [ "$CMUX" = 1 ] && [ "$DETACH" = 1 ]; then echo "tmux-win: -d and --cmux do not go together" >&2; exit 2; fi
 want=${1:-}
 if [ "$LIST" = 0 ] && [ -z "$want" ]; then usage >&2; exit 2; fi
 lwant=$(printf %s "$want" | tr '[:upper:]' '[:lower:]')

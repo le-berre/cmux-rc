@@ -105,3 +105,23 @@ rc() { run "$ROOT/bin/cmux-rc" "$@"; }
   CMUX_RC_HOST=h STUB_SSH_OUT=x run "$BATS_TEST_TMPDIR/bin/cmux-rc" --host-install
   [ "$status" -eq 0 ]
 }
+
+@test "--tabs takes any text, such as a version" {
+  CMUX_RC_HOST=h STUB_SSH_RC=255 rc --tabs 2.1.325
+  [ "$status" -eq 1 ]
+  [[ $output == *"could not read the windows"* ]]
+}
+
+@test "an org name may hold a space or a dot" {
+  CMUX_RC_HOST=h STUB_SSH_RC=1 rc 'my org.x'
+  [ "$status" -eq 1 ]
+  [[ $output != *"bad org name"* ]]
+}
+
+@test "tmux-win takes -d and --cmux in any order, not both" {
+  run "$ROOT/share/cmux-rc/tmux-win" -d --cmux x
+  [ "$status" -eq 2 ]
+  [[ $output == *"do not go together"* ]]
+  run "$ROOT/share/cmux-rc/tmux-win" --bogus x
+  [ "$status" -eq 2 ]
+}
