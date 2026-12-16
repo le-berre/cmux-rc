@@ -271,7 +271,8 @@ chmod +x $tmp/bin/glow $tmp/bin/open
 reset
 out=$(rc_ --sessions --md $tmp/report.md); rc=$?
 ok '(( rc == 0 )) && grep -q "^## Api-Manager\$" $tmp/report.md && [[ $out == *"$tmp/report.md"* && $out != *"## Api"* ]]' "--md FILE: report written there, path printed"
-[[ -n ${CI:-} ]] && { print -r -- "debug rc=$rc out=[$out]"; cat $tmp/report.md 2>&1 | head -20 }
+# Seen failing once on CI, never locally: on failure, show what it got.
+grep -q "^## Api-Manager\$" $tmp/report.md 2>/dev/null && (( rc == 0 )) || { print -r -- "  rc=$rc out=[$out]"; sed 's/^/  | /' $tmp/report.md 2>&1 | head -30 }
 reset
 out=$(rc_ --session api-man --open); rc=$?
 f=$(<$tmp/opened)
