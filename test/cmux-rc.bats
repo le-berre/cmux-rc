@@ -156,8 +156,15 @@ rc() { run "$ROOT/bin/cmux-rc" "$@"; }
   [ "$status" -eq 0 ]
 }
 
-@test "a bare name that is no dir attaches in the terminal under cmux 2" {
-  CMUX_RC_HOST=h STUB_CMUX_VERSION="cmux 2.0.0 (x; ghostty y)" STUB_SSH_RC=3 rc api-server </dev/null
+@test "under cmux 2 an org is refused before the host is asked" {
+  CMUX_RC_HOST=h STUB_CMUX_VERSION="cmux 2.0.0 (x; ghostty y)" STUB_SSH_RC=3 rc api-server
+  [ "$status" -eq 2 ]
+  [[ $output == *"SESSION:INDEX window"* ]]
+  ! grep -q "zsh -l -s" "$STUB_LOG"
+}
+
+@test "under cmux 2 a SESSION:INDEX window still attaches in the terminal" {
+  CMUX_RC_HOST=h STUB_CMUX_VERSION="cmux 2.0.0 (x; ghostty y)" rc 'api (h):2' </dev/null
   [[ $output != *"cmux-rc needs cmux 0.x"* ]]
   [[ $output == *"a window needs a terminal"* ]]   # it got to the window path
 }

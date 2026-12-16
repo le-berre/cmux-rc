@@ -83,8 +83,9 @@ cmux-rc                         # go
 > drops the old one: `cmux ssh-tmux`, `cmux mosh`, `workspace:N` refs and the remote-tmux
 > fields of `cmux workspace list --json` are gone. cmux-rc checks `cmux --version` and stops
 > with an error under cmux 2. Stay on cmux 0.x (do not accept the 2.0 update in the app) to
-> keep the workspaces and mirrors. `--list`, `--sessions`, `--session`, `--config` and
-> `--host-install` do not use the local cmux and still work. cmux 2 has its own remote
+> keep the workspaces and mirrors. `--list`, `--sessions`, `--session`, `--config`,
+> `--host-install` and a `SESSION:INDEX` window attached in the terminal do not use the local
+> cmux and still work. cmux 2 has its own remote
 > hosts (`cmux host enable` on the host, over Tailscale) that show a host's cmux sessions
 > in the sidebar, but not its tmux sessions. `CMUX_RC_SKIP_CMUX_CHECK=1` turns the check off.
 

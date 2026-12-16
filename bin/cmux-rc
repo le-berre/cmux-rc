@@ -292,7 +292,7 @@ need_cmux_0() {
   v=$(cmux --version 2>/dev/null | head -n 1) || v=
   [ -n "$v" ] || return 0   # no answer: let the cmux call itself report the problem
   if [[ $v == *ghostty* || $v =~ ^cmux\ ([1-9][0-9]*)\. ]]; then
-    die "this cmux is not supported ($v): cmux-rc needs cmux 0.x; cmux 2 removed \`cmux ssh-tmux\` and the CLI forms this script uses. --list, --sessions, --session and --host-install still work."
+    die "this cmux is not supported ($v): cmux-rc needs cmux 0.x; cmux 2 removed \`cmux ssh-tmux\` and the CLI forms this script uses. --list, --sessions, --session, --host-install and a SESSION:INDEX window (attached in this terminal) still work."
   fi
 }
 
@@ -375,9 +375,11 @@ elif [[ $ORG =~ $win_re ]]; then
 elif [[ -n "$ORG" && ! "$ORG" =~ ^[A-Za-z0-9\ ._-]*[A-Za-z0-9][A-Za-z0-9\ ._-]*$ ]]; then
   die "bad org name '$ORG'"
 fi
-# All sessions, --mirror and --tabs drive cmux: check now. An org is checked once it is
-# resolved below, as a bare name that is no dir becomes a window attached in this terminal.
-if [ "$LIST" = 0 ] && [ "$STATUS" = 0 ] && { [ -z "$ORG" ] || [ "$MIRROR" = 1 ] || [ "$TABS" = 1 ]; }; then need_cmux_0; fi
+# Every path below drives cmux, except --list, --status (it says when cmux does not answer) and
+# a SESSION:INDEX window attached in this terminal. Checked before any call to the host, so an
+# org's session is not started for nothing; a bare window name is refused too (it is resolved
+# on the host, after the session of an org of that name would be started).
+if [ "$LIST" = 0 ] && [ "$STATUS" = 0 ] && { [ -z "$WIN" ] || [ "$TABS" = 1 ]; }; then need_cmux_0; fi
 
 # --- all sessions / --list -------------------------------------------------------------------
 # No org, no --mirror/--no-start/--status: open every session the host has, one workspace each.
@@ -630,8 +632,6 @@ REMOTE
   fi
 }
 if [ "$STATUS" = 1 ]; then report; exit 0; fi
-# From here on cmux is driven, except for a window attached in this terminal.
-if [ -z "$WIN" ] || [ "$TABS" = 1 ]; then need_cmux_0; fi
 if [ -z "$SESSION" ] && [ -z "$WIN" ]; then
   cmux ssh-tmux "$HOST"
   LAUNCH_NOTE="mirrored the tmux sessions of $HOST with cmux ssh-tmux (no session started)"
