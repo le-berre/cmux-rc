@@ -1,0 +1,123 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Runs on the host. cmux-rc --host-install copies it there.
+# tmux-win — find a tmux window by name and open it in a new session, or list the open windows.
+#   tmux-win -l [text]             list the open windows (only the ones that match text)
+#   tmux-win api-server            attach here, in a new session of its own (inside tmux: switch)
+#   tmux-win -d api-server         make the new session and print its name; do not attach
+#   tmux-win --cmux api-server     open it in a new cmux workspace
+#   tmux-win 'acme (myhost):2'    open window 2 of that session (for two windows with one name)
+# The text matches the window name, the session name or the directory of the active pane,
+# and it ignores case. A SESSION:INDEX text that names a window exactly selects only that window. Many windows are named after the Claude version (2.1.325), so the
+# session name and the directory are the useful keys. Run `tmux-win -h` for the help.
+set -euo pipefail
+
+usage() {
+  cat <<'USAGE'
+tmux-win — find a tmux window by name and open it in a new session, or list the open windows.
+
+Usage:
+  tmux-win -l [TEXT]          List the open windows. With TEXT, list only the matches.
+  tmux-win [-d|--cmux] TEXT   Open the window that matches TEXT in a new session, and attach to it.
+  tmux-win -h                 Show this help.
+
+TEXT matches the window name, the session name or the directory of the active pane.
+The match ignores case and accepts part of a name. Grouped sessions share their windows,
+so the command shows one line for each group and window.
+If TEXT is SESSION:INDEX and names a window exactly, for example 'acme (myhost):2', the
+command selects only that window. Use it if two windows have the same name and directory.
+The list shows this form in its first column. Any session of the group can be the SESSION.
+The command does not attach to the target session. It makes a new session in the same group,
+with its own current window, and tmux removes it when you detach. So a second terminal
+(for example a new cmux shell) does not mirror the first one, and the first one keeps its window.
+With -d, the command makes the session, prints its name and does not attach. Remove it with
+`tmux kill-session -t NAME`.
+Exit codes: 1 if no window matches, 2 if more than one window matches.
+USAGE
+}
+
+LIST=0 CMUX=0 DETACH=0
+# Options in any order, before TEXT; "--" ends them.
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h|--help) usage; exit 0 ;;
+    -l|--list) LIST=1; shift ;;
+    --cmux) CMUX=1; shift ;;
+    -d) DETACH=1; shift ;;
+    --) shift; break ;;
+    -?*) echo "tmux-win: unknown option '$1'" >&2; usage >&2; exit 2 ;;
+    *) break ;;
+  esac
+done
+if [ "$CMUX" = 1 ] && [ "$DETACH" = 1 ]; then echo "tmux-win: -d and --cmux do not go together" >&2; exit 2; fi
+want=${1:-}
+if [ "$LIST" = 0 ] && [ -z "$want" ]; then usage >&2; exit 2; fi
+lwant=$(printf %s "$want" | tr '[:upper:]' '[:lower:]')
+
+# One record for each group and window: session, index, name, path, attached; fields split by
+# the unit separator (\037). tmux refuses control characters in session and window names, but a
+# pane path may hold any byte (even "|" or a newline). So the names come from one list-windows
+# call, and each path from its own call, with newline and \037 made printable ("\n", "^_")
+# before it joins the record: no path can split a record or shift a field.
+# Grouped sessions share windows. The record comes from the first session of the group found.
+# If TEXT is exactly SESSION:INDEX of a window (in any session of the group), only that window
+# matches. Otherwise TEXT matches part of the window name, the session name or the directory.
+US=$'\037'
+rows=$(tmux list-windows -a -F "#{session_name}$US#{window_index}$US#{window_name}$US#{session_group}$US#{session_attached}$US#{window_id}" 2>/dev/null |
+  while IFS=$US read -r sn wi wn sg sa wid; do
+    p=$(tmux display-message -p -t "$wid" '#{pane_current_path}' 2>/dev/null; printf x)
+    # PATH, the newline display-message adds, then x: drop the x and that one newline.
+    p=${p%x}; p=${p%$'\n'}
+    p=${p//$'\n'/\\n}; p=${p//$US/^_}
+    printf '%s\n' "$sn$US$wi$US$wn$US$p$US$sg$US$sa"
+  done |
+  awk -F"$US" -v w="$lwant" '
+    NF == 6 { k = ($5 != "") ? $5 FS $2 : $1 FS $2
+      if ($6 > 0) att[k] = 1
+      if (w != "" && tolower($1 ":" $2) == w) { exact[k] = 1; nx++ }
+      if (!(k in line)) { line[k] = $1 FS $2 FS $3 FS $4; order[++n] = k } }
+    END { for (i = 1; i <= n; i++) { k = order[i]; split(line[k], f, FS)
+            hay = tolower(f[3] " " f[1] " " f[4])
+            if (nx ? (k in exact) : (w == "" || index(hay, w)))
+              print line[k] FS (k in att ? "attached" : "") } }' || true)
+n=$(printf '%s' "$rows" | grep -c . || true)
+
+show() {
+  printf '%s\n' "$rows" | awk -F"$US" '{ p = $4; h = ENVIRON["HOME"]
+    # "~" only for $HOME itself or a path under it, not for "$HOME-old/x".
+    if (p == h) p = "~"; else if (index(p, h "/") == 1) p = "~" substr(p, length(h) + 1)
+    printf "  %-34s %-18s %-40s %s\n", $1 ":" $2, $3, p, $5 }'
+}
+
+if [ "$LIST" = 1 ]; then
+  if [ "$n" -eq 0 ]; then echo "tmux-win: no window matches '$want'" >&2; exit 1; fi
+  show; exit 0
+fi
+if [ "$n" -eq 0 ]; then echo "tmux-win: no window matches '$want'" >&2; exit 1; fi
+if [ "$n" -gt 1 ]; then echo "tmux-win: $n matches:" >&2; show >&2; exit 2; fi
+IFS=$US read -r s i _ <<<"$rows"
+# Do not attach to the target session: another client may show it, and two clients on one
+# session always show the same window. Make a new session in the same group instead. It has its
+# own current window. With destroy-unattached, tmux removes it when the last client detaches.
+# Set that option only after a client is attached: tmux removes at once a session with no client.
+new="$s win-$$"
+if [ "$DETACH" = 1 ]; then
+  tmux new-session -d -t "=$s" -s "$new"
+  tmux select-window -t "=$new:$i"
+  printf '%s\n' "$new"; exit 0
+fi
+chain=(\; set-option destroy-unattached on \; select-window -t ":$i")
+if [ "$CMUX" = 1 ]; then
+  q=$(printf '%q' "$new"); sq=$(printf '%q' "=$s")
+  exec cmux new-workspace --name "$s:$i" \
+    --command "tmux new-session -t $sq -s $q \\; set-option destroy-unattached on \\; select-window -t :$i"
+fi
+# Inside tmux, a new attached session fails ("sessions should be nested with care"): make the
+# session detached, switch the client to it, then set the option.
+if [ -n "${TMUX:-}" ]; then
+  tmux new-session -d -t "=$s" -s "$new"
+  tmux select-window -t "=$new:$i"
+  tmux switch-client -t "=$new"
+  exec tmux set-option -t "=$new:" destroy-unattached on
+fi
+exec tmux new-session -t "=$s" -s "$new" "${chain[@]}"

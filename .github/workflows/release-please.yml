@@ -1,0 +1,39 @@
+name: release-please
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: write
+  pull-requests: write
+jobs:
+  release-please:
+    runs-on: ubuntu-latest
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
+    steps:
+      - id: release
+        uses: googleapis/release-please-action@5c625bfb5d1ff62eadeeb3772007f7f66fdcf071 # v4.4.1
+        with:
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+  # Here, not in an `on: release` workflow: a release made with GITHUB_TOKEN triggers no workflow.
+  homebrew:
+    needs: release-please
+    if: needs.release-please.outputs.release_created == 'true'
+    runs-on: macos-latest
+    # The tap is written with HOMEBREW_TAP_TOKEN, not GITHUB_TOKEN: no rights on this repo.
+    permissions: {}
+    steps:
+      - uses: mislav/bump-homebrew-formula-action@56a283fa15557e9abaa4bdb63b8212abc68e655c # v3.6
+        with:
+          formula-name: cmux-rc
+          homebrew-tap: le-berre/homebrew-tap
+          tag-name: ${{ needs.release-please.outputs.tag_name }}
+          download-url: https://github.com/le-berre/cmux-rc/archive/refs/tags/${{ needs.release-please.outputs.tag_name }}.tar.gz
+          commit-message: |
+            {{formulaName}} {{version}}
+
+            Created by https://github.com/mislav/bump-homebrew-formula-action
+        env:
+          COMMITTER_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}

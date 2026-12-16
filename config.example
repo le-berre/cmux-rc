@@ -1,0 +1,33 @@
+# cmux-rc configuration: ~/.config/cmux-rc/config (or $XDG_CONFIG_HOME/cmux-rc/config).
+# KEY=value, one per line. Each key can also be set with a CMUX_RC_<KEY> environment variable,
+# which wins over this file; --host wins over both. Paths are on the host; "~" is its home.
+
+# The ssh alias of the host that runs Claude Code in tmux (required).
+HOST=myhost
+
+# The dirs on the host that get one session each ("<dir> (HOST)"): `cmux-rc <dir>`.
+CODE_DIR=~/code
+
+# The session `cmux-rc` opens when the host has none, and with no <dir>: "main (HOST)" in ~.
+DEFAULT_NAME=main
+DEFAULT_DIR=~
+# Browser pane of the default session; empty = none.
+DEFAULT_BROWSER_URL=
+
+# Browser pane of a <dir> session; {org} is the dir name. Empty = no browser pane.
+BROWSER_URL=https://github.com/{org}
+
+# Typed into a new tmux session.
+COMMAND=claude
+
+# cmux-tui on the host, to reattach Claude sessions that outlived a workspace. Empty = off.
+TUI=~/.local/bin/cmux-tui
+TUI_SESSION=cmux
+
+# tmux-win on the host (cmux-rc --host-install puts it there).
+TMUX_WIN=~/.local/bin/tmux-win
+
+# ssh connect timeout (s); wait for tmux to restore sessions after a reboot (s); tmux mouse.
+SSH_TIMEOUT=8
+RESTORE_WAIT=40
+TMUX_MOUSE=on
