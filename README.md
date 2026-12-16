@@ -1,35 +1,67 @@
+<div align="center">
+
 # cmux-rc
 
-Run Claude Code in tmux on a remote machine and use it from [cmux](https://cmux.com) on your Mac.
+**Claude Code in tmux on a remote machine, at home in [cmux](https://cmux.com) on your Mac.**
 
-`cmux-rc` opens one cmux workspace per tmux session on the host. tmux is on the left and a
-browser pane is on the right. Claude keeps running on the host when the laptop sleeps or the
-network drops, and the next `cmux-rc` reattaches.
+[![CI](https://github.com/le-berre/cmux-rc/actions/workflows/ci.yml/badge.svg)](https://github.com/le-berre/cmux-rc/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/le-berre/cmux-rc?sort=semver&color=blue)](https://github.com/le-berre/cmux-rc/releases)
+[![Homebrew](https://img.shields.io/badge/brew-le--berre%2Ftap%2Fcmux--rc-orange?logo=homebrew&logoColor=white)](https://github.com/le-berre/homebrew-tap)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+![macOS](https://img.shields.io/badge/macOS-000000?logo=apple&logoColor=white)
+[![Conventional Commits](https://img.shields.io/badge/conventional%20commits-1.0.0-fe5196?logo=conventionalcommits&logoColor=white)](https://www.conventionalcommits.org)
+
+[Install](#install) · [Usage](#usage) · [How it works](#how-it-works) · [Configuration](#configuration) · [Notes](#notes)
+
+</div>
+
+---
+
+`cmux-rc` opens one cmux workspace per tmux session on the host: tmux on the left, a browser
+pane on the right. Claude keeps running on the host when the laptop sleeps or the network
+drops, and the next `cmux-rc` reattaches.
 
 ```
-┌──────────────── acme (myhost) ───────────────┐
-│ tmux attach -t 'acme (myhost)' │ github.com/ │
-│ ❯ claude                       │ acme        │
-└──────────────────────────────────────────────┘
+┌─────────────────────────── acme (myhost) ───────────────────────────┐
+│ tmux attach -t 'acme (myhost)'       │  https://github.com/acme     │
+│                                      │                              │
+│ ✻ Welcome to Claude Code!            │  ┌────────────────────────┐  │
+│                                      │  │  acme                  │  │
+│ > _                                  │  │  ▸ api-server          │  │
+│                                      │  │  ▸ web                 │  │
+│                                      │  └────────────────────────┘  │
+└──────────────────────────────────────┴──────────────────────────────┘
+        your Mac ── ssh ──▶ myhost: tmux session "acme (myhost)"
 ```
+
+### Highlights
+
+- 🖥️ **One workspace per project.** Each dir in `~/code` on the host gets its own tmux session
+  and cmux workspace, titled `<dir> (host)`, so you always see where Claude runs.
+- 🔌 **Survives everything.** Sleep, Wi-Fi changes, reboots of the Mac: Claude keeps working on
+  the host, and a second run selects the open workspace instead of making another.
+- ♻️ **Reattach.** Claude sessions started in extra cmux tabs outlive the workspace and come
+  back as tabs next time.
+- 🔎 **Find anything.** `--tabs api` opens every tmux window or Claude session matching `api`.
+- ⚙️ **No bake-ins.** Host, dirs, command and browser URL come from a small config file.
 
 ## Install
 
-Homebrew:
+**Homebrew** (recommended):
 
 ```bash
 brew install le-berre/tap/cmux-rc
 brew upgrade cmux-rc            # update
 ```
 
-Or without Homebrew (installs to `~/.local`, or `PREFIX=...`):
+**Script** (installs to `~/.local`, or `PREFIX=...`):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/le-berre/cmux-rc/main/install.sh | sh
 cmux-rc --self-update           # update (also works for a Homebrew install)
 ```
 
-Then set your host and put the helper on it:
+**Then** set your host and put the helper on it:
 
 ```bash
 mkdir -p ~/.config/cmux-rc && echo 'HOST=myhost' > ~/.config/cmux-rc/config
@@ -39,12 +71,14 @@ cmux-rc                         # go
 
 ### Requirements
 
-- **Mac:** [cmux](https://cmux.com) (tested with 0.65.2), `jq` (macOS 15+ ships it), and an
-  ssh alias for the host in `~/.ssh/config` with key login.
-- **Host:** `zsh` (every remote step runs in `zsh -l`), `tmux`, Claude Code. Optional: `jq` and
-  cmux's `cmux-tui` there, to reattach Claude sessions that ran outside tmux.
-- `--mirror` / `--no-start` need cmux → Settings → Beta → "Remote tmux". `--mosh` needs mosh on
-  both machines and UDP 60000–61000 open to the host.
+| Where | Needs | Optional |
+|---|---|---|
+| **Mac** | [cmux](https://cmux.com) (tested with 0.65.2), `jq` (macOS 15+ ships it), an ssh alias for the host in `~/.ssh/config` with key login | mosh, for `--mosh` |
+| **Host** | `zsh` (every remote step runs in `zsh -l`), `tmux`, Claude Code | `jq` and cmux's `cmux-tui`, to reattach Claude sessions that ran outside tmux; mosh, for `--mosh` |
+
+> [!NOTE]
+> `--mirror` / `--no-start` need cmux → Settings → Beta → "Remote tmux". `--mosh` needs UDP
+> 60000–61000 open to the host.
 
 ## Usage
 
@@ -63,12 +97,12 @@ cmux-rc --ssh | --mosh        # a plain cmux ssh / mosh workspace, no tmux
 cmux-rc --host other ...      # another host for this run
 ```
 
-### How it works
+## How it works
 
 - **Sessions.** Each dir in `CODE_DIR` on the host (default `~/code`, e.g. one per GitHub org)
   gets a tmux session named `<dir> (HOST)`. The cmux workspace has the same title, so you see
   where Claude runs. With no dir, the session is `DEFAULT_NAME (HOST)` in `DEFAULT_DIR`.
-  `<dir>` matching ignores case, `-` and `_`; an exact match wins, else a unique prefix.
+  `<dir>` matching ignores case, `-`, `_`, `.` and `:`; an exact match wins, else a unique prefix.
 - **New sessions** start detached as an interactive shell with `COMMAND` (`claude`) typed into
   it, so the shell stays when Claude exits. tmux mouse mode is turned on for the session.
 - **After a reboot**, if the host's tmux server is under 2 minutes old (e.g. tmux-continuum is
@@ -85,7 +119,10 @@ cmux-rc --host other ...      # another host for this run
 
 `~/.config/cmux-rc/config` (or `$XDG_CONFIG_HOME/cmux-rc/config`), `KEY=value` lines. The file
 is parsed, never sourced. A `CMUX_RC_<KEY>` environment variable overrides the file; `--host`
-overrides both. `cmux-rc --config` prints the effective values and where each comes from.
+overrides both.
+
+> [!TIP]
+> `cmux-rc --config` prints the effective values and where each comes from.
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -107,11 +144,18 @@ Paths are on the host; `~` is expanded there. See [`config.example`](config.exam
 
 ## Notes
 
-- Don't rename a `--mirror` workspace in cmux: cmux renames the tmux session too, and the next
-  run doesn't find it. Use `tmux rename-session` on the host.
-- cmux 0.65.2 workarounds: the workspace title from `cmux ssh --name` is reset, so `cmux-rc`
-  renames it again; `cmux mosh` fails about 1 call in 4, so `--mosh` retries;
-  `cmux new-surface --command` fails in an ssh workspace, so tabs are made empty and typed into.
+> [!WARNING]
+> Don't rename a `--mirror` workspace in cmux: cmux renames the tmux session too, and the next
+> run doesn't find it. Use `tmux rename-session` on the host.
+
+<details>
+<summary>cmux 0.65.2 workarounds</summary>
+
+- The workspace title from `cmux ssh --name` is reset, so `cmux-rc` renames it again.
+- `cmux mosh` fails about 1 call in 4, so `--mosh` retries.
+- `cmux new-surface --command` fails in an ssh workspace, so tabs are made empty and typed into.
+
+</details>
 
 ## Contributing
 
@@ -120,4 +164,4 @@ from [conventional commits](https://www.conventionalcommits.org) by release-plea
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE) © 2026 Le-berre
