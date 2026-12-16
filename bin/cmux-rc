@@ -406,7 +406,7 @@ REMOTE
     [ -n "$out" ] || { echo "cmux-rc: no tmux windows on '$HOST'" >&2; [ "$DETAILS" = 1 ] || exit 0; }
     if [ "$DETAILS" = 0 ]; then printf '%s\n' "$out" | cut -d$'\037' -f2-; exit 0; fi
     h=$(helper) || exit 1
-    cards=$(ssh -o ConnectTimeout="$SSH_TIMEOUT" "$HOST" 'zsh -l -s -- cards' <"$h" 2>/dev/null) || cards=
+    cards=$(ssh -o ConnectTimeout="$SSH_TIMEOUT" "$HOST" 'zsh -l -s -- cards' <"$h") || cards=
     [ "${cards%%$'\n'*}" = ok ] || { printf '%s\n' "$out" | cut -d$'\037' -f2-; echo "cmux-rc: could not read the Claude sessions of '$HOST'" >&2; exit 1; }
     cards=${cards#ok}; cards=${cards#$'\n'}
     now=$(date +%s)

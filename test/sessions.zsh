@@ -92,6 +92,15 @@ recs=("${(@f)${$(helper cards)#ok$'\n'}}")
 g=(${(M)recs:#*evil*})
 ok '(( $#recs == 3 && $#g == 1 )) && (( ${#${(@ps:$S:)g[1]}} == 8 )) && [[ $g[1] == *"evil name x"* ]]' "cards: separators and newlines in a name are blanked; bad updatedAt skipped"
 rm $H/.claude/sessions/G.json $H/.claude/sessions/I.json
+# A dir that only starts like $HOME is shown whole, not as "~-old/x".
+mkdir -p $H-old/x
+sess J $me "$lstart" interactive Elsewhere s-j $H-old/x '' 1797000040000
+j=(${(M)${(f)"$(helper cards)"}:#*Elsewhere*})
+ok '[[ ${${(@ps:$S:)j[1]}[4]} == "$H-old/x" ]]' "cards: \$HOME-old/x is not shortened to ~-old/x"
+rm $H/.claude/sessions/J.json; rm -rf $H-old
+# No jq on the host: an error, not an empty list.
+out=$(HOME=$H PATH=/bin zsh $share/cmux-rc-sessions.zsh cards 2>&1 </dev/null); rc=$?
+ok '(( rc == 2 )) && [[ $out == *"jq is not installed"* && $out != ok* ]]' "no jq: exit 2 with a message"
 cat > $tmp/bin/tmux <<'STUB'
 #!/bin/zsh
 [[ $1 == display-message && $* == *"=api (myhost):1"* ]] && { print @7; exit 0 }

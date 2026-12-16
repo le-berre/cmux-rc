@@ -25,6 +25,8 @@ path=(~/.local/bin $path)
 CD=${CLAUDE_CONFIG_DIR:-$HOME/.claude}
 S=$'\037'
 TAIL_BYTES=400000
+# Without jq every session file would be skipped and the host would look idle: say so instead.
+(( $+commands[jq] )) || { print -r -- "cmux-rc: jq is not installed on this host (the Claude sessions need it)" >&2; exit 2 }
 
 # One row per live session, newest activity first:
 # sid pid name status cwd(~) window-id started updated transcript-path
@@ -47,7 +49,9 @@ rows() {
     # tmux field: "SESSION:@WIN.%PANE" -> @WIN
     [[ -n $tm ]] && tm=${${tm##*:}%%.*}
     tr=($CD/projects/*/$sid.jsonl(N))
-    print -r -- "$up$S$sid$S$pid$S$name$S$st$S${cwd/#$HOME/~}$S$tm$S$start$S$up$S${tr[1]:-}"
+    # "~" only for $HOME itself or a path under it, not for "$HOME-old/x".
+    if [[ $cwd == $HOME ]]; then cwd="~"; elif [[ $cwd == $HOME/* ]]; then cwd="~${cwd#$HOME}"; fi
+    print -r -- "$up$S$sid$S$pid$S$name$S$st$S$cwd$S$tm$S$start$S$up$S${tr[1]:-}"
   done | sort -t$S -k1,1nr | cut -d$S -f2-
 }
 
@@ -189,7 +193,11 @@ judge() {  # dir-for-output index row model bullets
 }
 
 # Terminal escapes out of claude's answer (C0 but tab and newline, DEL, C1).
-clean() { perl -CS -pe 's/[\x00-\x08\x0b-\x1f\x7f-\x9f]//g' 2>/dev/null || tr -d '\000-\010\013-\037\177' }
+# Without perl, tr works on bytes: it drops the C1 bytes too, at the cost of mangling non-ASCII text.
+clean() {
+  if (( $+commands[perl] )); then perl -CS -pe 's/[\x00-\x08\x0b-\x1f\x7f-\x9f]//g'
+  else LC_ALL=C tr -d '\000-\010\013-\037\177-\237'; fi
+}
 # Markdown from the model (and names, dirs) is untrusted: no raw HTML, no images, so a markdown
 # app opening the report (--open) loads nothing remote by itself. Links stay, but need a click.
 mdsafe() { sed -e 's/</\&lt;/g' -e 's/!\[/!\\[/g' }
