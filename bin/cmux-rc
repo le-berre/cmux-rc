@@ -365,14 +365,18 @@ want=${1:-}
 if [[ -z $want ]]; then
   dir=$ddir org=$dname
 else
-  norm() { local s=${1:l}; print -r -- ${${s//-/}//_/} }
-  w=$(norm $want) exact=() prefix=()
+  # Case, "-", "_", "." and ":" do not count. A session name has "_" for the dir's "." and ":",
+  # so a dir named $want, or whose session name is $want, wins (the all-sessions and --tabs runs pass it).
+  norm() { local s=${1:l}; print -r -- ${s//[-_.:]/} }
+  w=$(norm $want) same=() exact=() prefix=()
   for d in $code/*(/N:t); do
+    [[ $d == $want || ${d//[.:]/_} == $want ]] && same+=$d
     n=$(norm $d)
     [[ $n == $w ]] && exact+=$d
     [[ $n == ${w}* ]] && prefix+=$d
   done
-  if (( $#exact == 1 )); then match=$exact[1]
+  if (( $#same == 1 )); then match=$same[1]
+  elif (( $#exact == 1 )); then match=$exact[1]
   elif (( $#exact == 0 && $#prefix == 1 )); then match=$prefix[1]
   elif (( $#prefix )); then
     tilde $code
