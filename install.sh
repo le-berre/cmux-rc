@@ -19,7 +19,8 @@ case "$VERSION" in v[0-9]*) ;; *) echo "install.sh: bad VERSION '$VERSION'" >&2;
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 curl -fsSL "https://github.com/$REPO/archive/refs/tags/$VERSION.tar.gz" | tar -xz -C "$tmp"
-src=$(find "$tmp" -mindepth 1 -maxdepth 1 -type d | head -n 1)
+src=
+for d in "$tmp"/*/; do src=${d%/}; break; done
 [ -f "$src/bin/cmux-rc" ] || { echo "install.sh: $VERSION has no bin/cmux-rc" >&2; exit 1; }
 
 mkdir -p "$PREFIX/bin" "$PREFIX/share/cmux-rc"

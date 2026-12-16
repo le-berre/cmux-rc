@@ -47,25 +47,38 @@ want=${1:-}
 if [ "$LIST" = 0 ] && [ -z "$want" ]; then usage >&2; exit 2; fi
 lwant=$(printf %s "$want" | tr '[:upper:]' '[:lower:]')
 
-# One line for each group and window: session|index|name|path|attached|active.
-# Grouped sessions share windows. The line comes from the first session of the group that has
-# a client, else from the first session found.
+# One record for each group and window: session, index, name, path, attached; fields split by
+# the unit separator (\037). tmux refuses control characters in session and window names, but a
+# pane path may hold any byte (even "|" or a newline). So the names come from one list-windows
+# call, and each path from its own call, with newline and \037 made printable ("\n", "^_")
+# before it joins the record: no path can split a record or shift a field.
+# Grouped sessions share windows. The record comes from the first session of the group found.
 # If TEXT is exactly SESSION:INDEX of a window (in any session of the group), only that window
 # matches. Otherwise TEXT matches part of the window name, the session name or the directory.
-rows=$(tmux list-windows -a -F '#{session_name}|#{window_index}|#{window_name}|#{pane_current_path}|#{session_group}|#{session_attached}|#{window_active}' 2>/dev/null |
-  awk -F'|' -v w="$lwant" '
-    { k = ($5 != "") ? $5 "|" $2 : $1 "|" $2
+US=$'\037'
+rows=$(tmux list-windows -a -F "#{session_name}$US#{window_index}$US#{window_name}$US#{session_group}$US#{session_attached}$US#{window_id}" 2>/dev/null |
+  while IFS=$US read -r sn wi wn sg sa wid; do
+    p=$(tmux display-message -p -t "$wid" '#{pane_current_path}' 2>/dev/null; printf x)
+    # PATH, the newline display-message adds, then x: drop the x and that one newline.
+    p=${p%x}; p=${p%$'\n'}
+    p=${p//$'\n'/\\n}; p=${p//$US/^_}
+    printf '%s\n' "$sn$US$wi$US$wn$US$p$US$sg$US$sa"
+  done |
+  awk -F"$US" -v w="$lwant" '
+    NF == 6 { k = ($5 != "") ? $5 FS $2 : $1 FS $2
       if ($6 > 0) att[k] = 1
       if (w != "" && tolower($1 ":" $2) == w) { exact[k] = 1; nx++ }
-      if (!(k in line)) { line[k] = $1 "|" $2 "|" $3 "|" $4; order[++n] = k } }
-    END { for (i = 1; i <= n; i++) { k = order[i]; split(line[k], f, "|")
+      if (!(k in line)) { line[k] = $1 FS $2 FS $3 FS $4; order[++n] = k } }
+    END { for (i = 1; i <= n; i++) { k = order[i]; split(line[k], f, FS)
             hay = tolower(f[3] " " f[1] " " f[4])
             if (nx ? (k in exact) : (w == "" || index(hay, w)))
-              print line[k] "|" (k in att ? "attached" : "") } }' || true)
+              print line[k] FS (k in att ? "attached" : "") } }' || true)
 n=$(printf '%s' "$rows" | grep -c . || true)
 
 show() {
-  printf '%s\n' "$rows" | awk -F'|' '{ p = $4; sub(ENVIRON["HOME"], "~", p)
+  printf '%s\n' "$rows" | awk -F"$US" '{ p = $4; h = ENVIRON["HOME"]
+    # "~" only for $HOME itself or a path under it, not for "$HOME-old/x".
+    if (p == h) p = "~"; else if (index(p, h "/") == 1) p = "~" substr(p, length(h) + 1)
     printf "  %-34s %-18s %-40s %s\n", $1 ":" $2, $3, p, $5 }'
 }
 
@@ -75,7 +88,7 @@ if [ "$LIST" = 1 ]; then
 fi
 if [ "$n" -eq 0 ]; then echo "tmux-win: no window matches '$want'" >&2; exit 1; fi
 if [ "$n" -gt 1 ]; then echo "tmux-win: $n matches:" >&2; show >&2; exit 2; fi
-IFS='|' read -r s i _ <<<"$rows"
+IFS=$US read -r s i _ <<<"$rows"
 # Do not attach to the target session: another client may show it, and two clients on one
 # session always show the same window. Make a new session in the same group instead. It has its
 # own current window. With destroy-unattached, tmux removes it when the last client detaches.
